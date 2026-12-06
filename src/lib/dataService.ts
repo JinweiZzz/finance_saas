@@ -1,0 +1,363 @@
+import { supabase } from './supabase';
+import {
+  DEMO_COMMENTS,
+  DEMO_FX_RATES,
+  DEMO_HOLDINGS,
+  DEMO_NOTES,
+  DEMO_QUOTES,
+  DEMO_SETTINGS,
+  DEMO_TRANSACTIONS,
+  buildDemoBenchmarks,
+  buildDemoSnapshots,
+} from './demoData';
+import type {
+  AppSettings,
+  BenchmarkPoint,
+  FxRate,
+  Holding,
+  JournalNote,
+  LocalPreferences,
+  MarketQuote,
+  NoteComment,
+  PortfolioSnapshot,
+  Transaction,
+} from '../types';
+
+const DEMO_STORAGE_KEY = 'fwb_demo_state_v2';
+const PREFS_STORAGE_KEY = 'fwb_local_prefs_v1';
+
+export interface WorkspaceData {
+  settings: AppSettings;
+  holdings: Holding[];
+  quotes: MarketQuote[];
+  fxRates: FxRate[];
+  snapshots: PortfolioSnapshot[];
+  benchmarks: BenchmarkPoint[];
+  notes: JournalNote[];
+  comments: NoteComment[];
+  transactions: Transaction[];
+}
+
+export const DEFAULT_LOCAL_PREFS: LocalPreferences = {
+  colorScheme: 'cn',
+  hideAmounts: false,
+  aiBaseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+  aiApiKey: '',
+  aiModel: '',
+  syncRepo: '',
+  syncWorkflow: 'sync-quotes.yml',
+  syncToken: '',
+};
+
+export function loadLocalPrefs(): LocalPreferences {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_LOCAL_PREFS };
+    return { ...DEFAULT_LOCAL_PREFS, ...JSON.parse(raw) };
+  } catch {
+    return { ...DEFAULT_LOCAL_PREFS };
+  }
+}
+
+export function saveLocalPrefs(prefs: LocalPreferences): void {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+}
+
+function loadDemoState(): WorkspaceData {
+  try {
+    const raw = localStorage.getItem(DEMO_STORAGE_KEY);
+    if (raw) {
+      return JSON.parse(raw) as WorkspaceData;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  const initial: WorkspaceData = {
+    settings: { ...DEMO_SETTINGS },
+    holdings: [...DEMO_HOLDINGS],
+    quotes: [...DEMO_QUOTES],
+    fxRates: [...DEMO_FX_RATES],
+    snapshots: buildDemoSnapshots(),
+    benchmarks: buildDemoBenchmarks(),
+    notes: [...DEMO_NOTES],
+    comments: [...DEMO_COMMENTS],
+    transactions: [...DEMO_TRANSACTIONS],
+  };
+  saveDemoState(initial);
+  return initial;
+}
+
+function saveDemoState(state: WorkspaceData): void {
+  try {
+    localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function resetDemoState(): WorkspaceData {
+  localStorage.removeItem(DEMO_STORAGE_KEY);
+  return loadDemoState();
+}
+
+export async function fetchWorkspaceData(demoMode: boolean): Promise<WorkspaceData> {
+  if (demoMode || !supabase) {
+    return loadDemoState();
+  }
+
+  const [
+    settingsRes,
+    holdingsRes,
+    quotesRes,
+    fxRes,
+    snapshotsRes,
+    benchmarksRes,
+    notesRes,
+    commentsRes,
+    txRes,
+  ] = await Promise.all([
+    supabase.from('app_settings').select('*').eq('id', 1).maybeSingle(),
+    supabase.from('holdings').select('*').order('updated_at', { ascending: false }),
+    supabase.from('market_quotes').select('*'),
+    supabase.from('fx_rates').select('*'),
+    supabase.from('portfolio_snapshots').select('*').order('snapshot_date', { ascending: true }).limit(2000),
+    supabase.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: true }).limit(3000),
+    supabase.from('journal_notes').select('*').order('is_pinned', { ascending: false }).order('updated_at', { ascending: false }),
+    supabase.from('note_comments').select('*').order('created_at', { ascending: true }),
+    supabase.from('transactions').select('*').order('tx_date', { ascending: false }).limit(200),
+  ]);
+
+  // Note: benchmarksRes may fail gracefully if user hasn't run updated schema yet
+  const firstError =
+    settingsRes.error ||
+    holdingsRes.error ||
+    quotesRes.error ||
+    fxRes.error ||
+    snapshotsRes.error ||
+    notesRes.error ||
+    commentsRes.error ||
+    txRes.error;
+  if (firstError) {
+    throw new Error(firstError.message);
+  }
+
+  return {
+    settings: (settingsRes.data as AppSettings) || { ...DEMO_SETTINGS },
+    holdings: (holdingsRes.data as Holding[]) || [],
+    quotes: (quotesRes.data as MarketQuote[]) || [],
+    fxRates: (fxRes.data as FxRate[]) || [],
+    snapshots: (snapshotsRes.data as PortfolioSnapshot[]) || [],
+    benchmarks: (benchmarksRes.data as BenchmarkPoint[]) || [],
+    notes: (notesRes.data as JournalNote[]) || [],
+    comments: (commentsRes.data as NoteComment[]) || [],
+    transactions: (txRes.data as Transaction[]) || [],
+  };
+}
+
+export async function upsertHolding(
+  demoMode: boolean,
+  holding: Omit<Holding, 'id'> & { id?: string }
+): Promise<Holding> {
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    const saved: Holding = {
+      ...holding,
+      id: holding.id || `demo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      updated_at: new Date().toISOString(),
+    };
+    const idx = state.holdings.findIndex((h) => h.id === saved.id);
+    if (idx >= 0) state.holdings[idx] = saved;
+    else state.holdings.unshift(saved);
+    saveDemoState(state);
+    return saved;
+  }
+
+  const payload = { ...holding };
+  if (!payload.id) delete payload.id;
+  const { data, error } = await supabase.from('holdings').upsert(payload).select().single();
+  if (error) throw new Error(error.message);
+  return data as Holding;
+}
+
+export async function deleteHolding(demoMode: boolean, id: string): Promise<void> {
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    state.holdings = state.holdings.filter((h) => h.id !== id);
+    saveDemoState(state);
+    return;
+  }
+  const { error } = await supabase.from('holdings').delete().eq('id', id);
+  if (error) throw new Error(error.message);
+}
+
+export async function recordTransactionAndAdjustHolding(
+  demoMode: boolean,
+  holding: Holding,
+  tx: Omit<Transaction, 'id' | 'holding_id' | 'owner' | 'platform' | 'symbol' | 'name' | 'currency'>
+): Promise<void> {
+  const curShares = Number(holding.shares) || 0;
+  const curCost = Number(holding.avg_cost) || 0;
+  let newShares = curShares;
+  let newAvgCost = curCost;
+
+  if (tx.tx_type === 'buy') {
+    const totalCost = curShares * curCost + tx.shares * tx.price + (tx.fee || 0);
+    newShares = curShares + tx.shares;
+    newAvgCost = newShares > 0 ? totalCost / newShares : curCost;
+  } else if (tx.tx_type === 'sell') {
+    newShares = Math.max(0, curShares - tx.shares);
+  } else if (tx.tx_type === 'adjust') {
+    newShares = tx.shares;
+    if (tx.price > 0) newAvgCost = tx.price;
+  }
+
+  const txPayload: Omit<Transaction, 'id'> = {
+    holding_id: holding.id,
+    owner: holding.owner,
+    platform: holding.platform,
+    symbol: holding.symbol,
+    name: holding.name,
+    currency: holding.currency,
+    ...tx,
+  };
+
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    state.transactions.unshift({ ...txPayload, id: `tx-${Date.now()}`, created_at: new Date().toISOString() });
+    const idx = state.holdings.findIndex((h) => h.id === holding.id);
+    if (idx >= 0) {
+      state.holdings[idx] = {
+        ...state.holdings[idx],
+        shares: Number(newShares.toFixed(6)),
+        avg_cost: Number(newAvgCost.toFixed(6)),
+        is_active: newShares > 0 || tx.tx_type === 'dividend',
+      };
+    }
+    saveDemoState(state);
+    return;
+  }
+
+  const { error: txErr } = await supabase.from('transactions').insert(txPayload);
+  if (txErr) throw new Error(txErr.message);
+
+  if (tx.tx_type !== 'dividend') {
+    const { error: hErr } = await supabase
+      .from('holdings')
+      .update({
+        shares: Number(newShares.toFixed(6)),
+        avg_cost: Number(newAvgCost.toFixed(6)),
+        is_active: newShares > 0,
+      })
+      .eq('id', holding.id);
+    if (hErr) throw new Error(hErr.message);
+  }
+}
+
+export async function upsertNote(
+  demoMode: boolean,
+  note: Omit<JournalNote, 'id' | 'created_at' | 'updated_at'> & { id?: string }
+): Promise<JournalNote> {
+  const now = new Date().toISOString();
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    const existing = note.id ? state.notes.find((n) => n.id === note.id) : undefined;
+    const saved: JournalNote = {
+      ...note,
+      id: note.id || `note-${Date.now()}`,
+      created_at: existing?.created_at || now,
+      updated_at: now,
+    };
+    const idx = state.notes.findIndex((n) => n.id === saved.id);
+    if (idx >= 0) state.notes[idx] = saved;
+    else state.notes.unshift(saved);
+    saveDemoState(state);
+    return saved;
+  }
+
+  const payload = { ...note };
+  if (!payload.id) delete payload.id;
+  const { data, error } = await supabase.from('journal_notes').upsert(payload).select().single();
+  if (error) throw new Error(error.message);
+  return data as JournalNote;
+}
+
+export async function deleteNote(demoMode: boolean, id: string): Promise<void> {
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    state.notes = state.notes.filter((n) => n.id !== id);
+    state.comments = state.comments.filter((c) => c.note_id !== id);
+    saveDemoState(state);
+    return;
+  }
+  const { error } = await supabase.from('journal_notes').delete().eq('id', id);
+  if (error) throw new Error(error.message);
+}
+
+export async function addNoteComment(
+  demoMode: boolean,
+  payload: { note_id: string; author: 'me' | 'partner'; author_email?: string; content: string }
+): Promise<NoteComment> {
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    const saved: NoteComment = {
+      ...payload,
+      id: `cmt-${Date.now()}`,
+      created_at: new Date().toISOString(),
+    };
+    state.comments.push(saved);
+    saveDemoState(state);
+    return saved;
+  }
+  const { data, error } = await supabase.from('note_comments').insert(payload).select().single();
+  if (error) throw new Error(error.message);
+  return data as NoteComment;
+}
+
+export async function updateAppSettings(
+  demoMode: boolean,
+  settings: Partial<AppSettings>
+): Promise<void> {
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    state.settings = { ...state.settings, ...settings, id: 1 };
+    saveDemoState(state);
+    return;
+  }
+  const { error } = await supabase.from('app_settings').upsert({ id: 1, ...settings });
+  if (error) throw new Error(error.message);
+}
+
+export async function upsertFxRate(demoMode: boolean, pair: string, rate: number): Promise<void> {
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    const idx = state.fxRates.findIndex((f) => f.pair === pair);
+    const row: FxRate = { pair, rate, source: 'manual', updated_at: new Date().toISOString() };
+    if (idx >= 0) state.fxRates[idx] = row;
+    else state.fxRates.push(row);
+    saveDemoState(state);
+    return;
+  }
+  const { error } = await supabase.from('fx_rates').upsert({ pair, rate, source: 'manual' });
+  if (error) throw new Error(error.message);
+}
+
+export async function triggerGithubQuoteSync(prefs: LocalPreferences): Promise<void> {
+  if (!prefs.syncRepo || !prefs.syncToken) {
+    throw new Error('请先在设置页填写私有同步仓库名称 (owner/repo) 和 GitHub PAT。');
+  }
+  const workflow = prefs.syncWorkflow || 'sync-quotes.yml';
+  const url = `https://api.github.com/repos/${prefs.syncRepo.trim()}/actions/workflows/${workflow}/dispatches`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${prefs.syncToken.trim()}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ ref: 'main' }),
+  });
+  if (!resp.ok) {
+    const txt = await resp.text();
+    throw new Error(`触发失败 (${resp.status}): ${txt.slice(0, 200)}`);
+  }
+}

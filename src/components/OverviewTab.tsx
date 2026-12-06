@@ -1,0 +1,630 @@
+import { useMemo, useState } from 'react';
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Legend,
+  Line,
+  LineChart,
+  Pie,
+  PieChart,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { ArrowDownRight, ArrowUpRight, Calendar, Layers, RefreshCw, TrendingUp, Wallet } from 'lucide-react';
+import {
+  buildComparisonSeries,
+  formatMoney,
+  formatPct,
+  pnlBadgeClass,
+  pnlColorClass,
+  resolvePresetStartDate,
+  type PortfolioSummary,
+  type TimeframePreset,
+} from '../lib/calculations';
+import type {
+  AppSettings,
+  BenchmarkCode,
+  BenchmarkPoint,
+  EnrichedHolding,
+  LocalPreferences,
+  PortfolioSnapshot,
+  ScopeKey,
+} from '../types';
+import { BENCHMARK_META, BENCHMARK_ORDER, PLATFORM_META } from '../types';
+
+interface OverviewTabProps {
+  summary: PortfolioSummary;
+  holdings: EnrichedHolding[];
+  snapshots: PortfolioSnapshot[];
+  benchmarks: BenchmarkPoint[];
+  scope: ScopeKey;
+  settings: AppSettings;
+  prefs: LocalPreferences;
+  usdCnyRate: number;
+  lastQuoteUpdatedAt?: string;
+  onSelectSymbolNote: (symbol: string) => void;
+  onTriggerSync?: () => void;
+  syncing?: boolean;
+}
+
+const PRESETS: { key: TimeframePreset; label: string }[] = [
+  { key: '7d', label: '7D' },
+  { key: '1m', label: '1M' },
+  { key: '3m', label: '3M' },
+  { key: '6m', label: '6M' },
+  { key: 'ytd', label: 'YTD' },
+  { key: '1y', label: '1Y' },
+  { key: 'all', label: '全部' },
+  { key: 'custom', label: '自定义' },
+];
+
+export function OverviewTab({
+  summary,
+  holdings,
+  snapshots,
+  benchmarks,
+  scope,
+  settings,
+  prefs,
+  usdCnyRate,
+  lastQuoteUpdatedAt,
+  onSelectSymbolNote,
+  onTriggerSync,
+  syncing,
+}: OverviewTabProps) {
+  const todayStr = useMemo(
+    () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }),
+    []
+  );
+
+  const [preset, setPreset] = useState<TimeframePreset>('3m');
+  const [customStart, setCustomStart] = useState(() => resolvePresetStartDate('3m', todayStr) || '');
+  const [customEnd, setCustomEnd] = useState(todayStr);
+  const [chartMode, setChartMode] = useState<'compare' | 'value'>('compare');
+  const [selectedBenchmarks, setSelectedBenchmarks] = useState<BenchmarkCode[]>(['CSI300', 'SP500']);
+
+  const hide = prefs.hideAmounts;
+  const scheme = prefs.colorScheme;
+
+  const ownerName = (key: 'me' | 'partner' | 'joint') => {
+    if (key === 'me') return settings.me_label;
+    if (key === 'partner') return settings.partner_label;
+    return settings.joint_label;
+  };
+
+  function toggleBenchmark(code: BenchmarkCode) {
+    setSelectedBenchmarks((prev) =>
+      prev.includes(code) ? prev.filter((c) => c !== code) : [...prev, code]
+    );
+  }
+
+  const effectiveRange = useMemo(() => {
+    if (preset === 'custom') {
+      return { startDate: customStart || null, endDate: customEnd || null };
+    }
+    return {
+      startDate: resolvePresetStartDate(preset, todayStr),
+      endDate: todayStr,
+    };
+  }, [preset, customStart, customEnd, todayStr]);
+
+  const comparison = useMemo(
+    () =>
+      buildComparisonSeries({
+        snapshots,
+        benchmarks,
+        scope,
+        selectedBenchmarks,
+        startDate: effectiveRange.startDate,
+        endDate: effectiveRange.endDate,
+        liveToday: {
+          date: todayStr,
+          totalValueCny: summary.totalValueCny,
+          returnPct: summary.totalPnlPct,
+        },
+      }),
+    [snapshots, benchmarks, scope, selectedBenchmarks, effectiveRange, todayStr, summary]
+  );
+
+  const topMovers = useMemo(() => {
+    return [...holdings]
+      .filter((h) => h.market !== 'CASH' && h.market !== 'FIXED')
+      .sort((a, b) => Math.abs(b.dailyPnlCny) - Math.abs(a.dailyPnlCny))
+      .slice(0, 6);
+  }, [holdings]);
+
+  const totalUsdApprox = usdCnyRate > 0 ? summary.totalValueCny / usdCnyRate : 0;
+
+  return (
+    <div className="space-y-5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="rounded-2xl bg-slate-900 text-white p-5 shadow-sm">
+          <div className="flex items-center justify-between text-slate-300 text-xs">
+            <span className="flex items-center gap-1.5">
+              <Wallet className="w-3.5 h-3.5 text-sky-400" />
+              总资产估值 (CNY)
+            </span>
+            <span className="text-[11px] bg-white/10 px-2 py-0.5 rounded-full">
+              ≈ {formatMoney(totalUsdApprox, 'USD', { hide })}
+            </span>
+          </div>
+          <div className="mt-2.5 text-2xl sm:text-3xl font-bold tracking-tight">
+            {formatMoney(summary.totalValueCny, 'CNY', { hide })}
+          </div>
+          <div className="mt-2 text-xs text-slate-400 flex items-center justify-between">
+            <span>投入成本 {formatMoney(summary.totalCostCny, 'CNY', { hide })}</span>
+            <span>USD/CNY {usdCnyRate.toFixed(4)}</span>
+          </div>
+        </div>
+
+        <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-xs">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>今日预估盈亏</span>
+            <span className={`px-2 py-0.5 rounded-full font-medium ${pnlBadgeClass(summary.dailyPnlCny, scheme)}`}>
+              {formatPct(summary.dailyPnlPct)}
+            </span>
+          </div>
+          <div className={`mt-2.5 text-2xl font-bold tracking-tight ${pnlColorClass(summary.dailyPnlCny, scheme)}`}>
+            {formatMoney(summary.dailyPnlCny, 'CNY', { signed: true, hide })}
+          </div>
+          <div className="mt-2 text-xs text-slate-400">
+            含 A股/美股/港股/沪金与场外基金估值
+          </div>
+        </div>
+
+        <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-xs">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>累计持仓收益</span>
+            <span className={`px-2 py-0.5 rounded-full font-medium ${pnlBadgeClass(summary.totalPnlCny, scheme)}`}>
+              {formatPct(summary.totalPnlPct)}
+            </span>
+          </div>
+          <div className={`mt-2.5 text-2xl font-bold tracking-tight ${pnlColorClass(summary.totalPnlCny, scheme)}`}>
+            {formatMoney(summary.totalPnlCny, 'CNY', { signed: true, hide })}
+          </div>
+          <div className="mt-2 text-xs text-slate-400">
+            共 {holdings.length} 个活跃持仓标的
+          </div>
+        </div>
+
+        <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-xs flex flex-col justify-between">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>行情同步状态</span>
+            {onTriggerSync && (
+              <button
+                type="button"
+                onClick={onTriggerSync}
+                disabled={syncing}
+                className="inline-flex items-center gap-1 text-sky-600 hover:text-sky-700 font-medium cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                <span>{syncing ? '触发中' : '立即同步'}</span>
+              </button>
+            )}
+          </div>
+          <div className="mt-2 text-sm font-semibold text-slate-800">
+            {lastQuoteUpdatedAt
+              ? new Date(lastQuoteUpdatedAt).toLocaleString('zh-CN', {
+                  month: '2-digit',
+                  day: '2-digit',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })
+              : '等待首次行情同步'}
+          </div>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {summary.byOwner.map((item) => (
+              <span
+                key={item.owner}
+                className="text-[11px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-md"
+              >
+                {ownerName(item.owner)} {item.weightPct.toFixed(0)}%
+              </span>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="lg:col-span-2 rounded-2xl bg-white border border-slate-200/80 p-5 shadow-xs space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <TrendingUp className="w-4 h-4 text-slate-700" />
+              <h2 className="text-sm font-semibold text-slate-900">收益曲线 &amp; 大盘对比</h2>
+              {comparison.startDate && (
+                <span className="text-[11px] text-slate-400 hidden sm:inline">
+                  {comparison.startDate} ~ {comparison.endDate}
+                </span>
+              )}
+            </div>
+
+            <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setChartMode('compare')}
+                className={`px-2.5 py-1 rounded-md cursor-pointer ${
+                  chartMode === 'compare' ? 'bg-white text-slate-900 shadow-xs font-medium' : 'text-slate-500'
+                }`}
+              >
+                收益 vs 大盘
+              </button>
+              <button
+                type="button"
+                onClick={() => setChartMode('value')}
+                className={`px-2.5 py-1 rounded-md cursor-pointer ${
+                  chartMode === 'value' ? 'bg-white text-slate-900 shadow-xs font-medium' : 'text-slate-500'
+                }`}
+              >
+                总资产
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex flex-wrap rounded-lg bg-slate-100 p-0.5 text-[11px]">
+              {PRESETS.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => {
+                    setPreset(item.key);
+                    if (item.key !== 'custom') {
+                      const nextStart = resolvePresetStartDate(item.key, todayStr);
+                      if (nextStart) setCustomStart(nextStart);
+                      setCustomEnd(todayStr);
+                    }
+                  }}
+                  className={`px-2 py-1 rounded-md cursor-pointer transition ${
+                    preset === item.key ? 'bg-white text-slate-900 shadow-xs font-semibold' : 'text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+
+            {preset === 'custom' && (
+              <div className="flex items-center gap-1.5 text-xs">
+                <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                <input
+                  type="date"
+                  value={customStart}
+                  max={customEnd || todayStr}
+                  onChange={(e) => setCustomStart(e.target.value)}
+                  className="rounded-lg border border-slate-200 px-2 py-1 text-xs"
+                />
+                <span className="text-slate-400">~</span>
+                <input
+                  type="date"
+                  value={customEnd}
+                  min={customStart}
+                  max={todayStr}
+                  onChange={(e) => setCustomEnd(e.target.value)}
+                  className="rounded-lg border border-slate-200 px-2 py-1 text-xs"
+                />
+              </div>
+            )}
+          </div>
+
+          {chartMode === 'compare' && (
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-slate-400 mr-1">叠加对比大盘：</span>
+                {BENCHMARK_ORDER.map((code) => {
+                  const active = selectedBenchmarks.includes(code);
+                  const meta = BENCHMARK_META[code];
+                  return (
+                    <button
+                      key={code}
+                      type="button"
+                      onClick={() => toggleBenchmark(code)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border transition cursor-pointer ${
+                        active
+                          ? 'bg-slate-900 text-white border-slate-900 font-medium'
+                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span className="w-2 h-2 rounded-full" style={{ backgroundColor: meta.color }} />
+                      <span>{meta.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 rounded-xl bg-slate-50 border border-slate-100 px-3 py-2 text-xs">
+                <div className="flex items-center gap-1.5 pr-3 border-r border-slate-200">
+                  <span className="text-slate-500">区间组合收益</span>
+                  <span className={`font-bold ${pnlColorClass(comparison.portfolioPeriodReturnPct, scheme)}`}>
+                    {formatPct(comparison.portfolioPeriodReturnPct)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 pr-3 border-r border-slate-200">
+                  <span className="text-slate-500">最大回撤</span>
+                  <span className="font-semibold text-slate-700">{comparison.maxDrawdownPct.toFixed(2)}%</span>
+                </div>
+                {selectedBenchmarks.map((code) => {
+                  const stats = comparison.benchmarkReturns[code];
+                  if (!stats) return null;
+                  return (
+                    <div key={code} className="flex items-center gap-1.5 text-[11px]">
+                      <span className="w-2 h-2 rounded-full" style={{ backgroundColor: BENCHMARK_META[code].color }} />
+                      <span className="text-slate-600">{BENCHMARK_META[code].label}</span>
+                      <span className="font-medium text-slate-800">{formatPct(stats.periodReturnPct)}</span>
+                      <span className={`px-1.5 py-0.5 rounded font-medium ${pnlBadgeClass(stats.alphaPct, scheme)}`}>
+                        超额 {formatPct(stats.alphaPct)}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="h-72 w-full">
+            {comparison.series.length > 0 ? (
+              <ResponsiveContainer width="100%" height="100%">
+                {chartMode === 'compare' ? (
+                  <LineChart data={comparison.series} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
+                    <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+                    <YAxis
+                      tick={{ fontSize: 11, fill: '#64748b' }}
+                      axisLine={false}
+                      tickLine={false}
+                      width={52}
+                      tickFormatter={(v: number) => `${v > 0 ? '+' : ''}${v}%`}
+                    />
+                    <ReferenceLine y={0} stroke="#cbd5e1" strokeDasharray="3 3" />
+                    <Tooltip
+                      contentStyle={{
+                        borderRadius: '12px',
+                        border: '1px solid #e2e8f0',
+                        fontSize: '12px',
+                      }}
+                      formatter={(val: number, name: string) => [formatPct(Number(val)), name]}
+                      labelFormatter={(label, payload) => {
+                        const full = payload?.[0]?.payload?.fullDate || label;
+                        return `日期：${full}（以区间起点归一化为 0%）`;
+                      }}
+                    />
+                    <Legend wrapperStyle={{ fontSize: '11px' }} />
+                    <Line
+                      type="monotone"
+                      dataKey="portfolioReturnPct"
+                      name="我的组合"
+                      stroke="#0284c7"
+                      strokeWidth={2.6}
+                      dot={false}
+                      activeDot={{ r: 4 }}
+                    />
+                    {selectedBenchmarks.map((code) => (
+                      <Line
+                        key={code}
+                        type="monotone"
+                        dataKey={code}
+                        name={BENCHMARK_META[code].label}
+                        stroke={BENCHMARK_META[code].color}
+                        strokeWidth={1.7}
+                        strokeDasharray="4 3"
+                        dot={false}
+                        connectNulls
+                      />
+                    ))}
+                  </LineChart>
+                ) : (
+                  <AreaChart data={comparison.series} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+                    <defs>
+                      <linearGradient id="wealthGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#0ea5e9" stopOpacity={0.25} />
+                        <stop offset="95%" stopColor="#0ea5e9" stopOpacity={0.01} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
+                    <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+                    <YAxis
+                      tick={{ fontSize: 11, fill: '#64748b' }}
+                      axisLine={false}
+                      tickLine={false}
+                      width={58}
+                      tickFormatter={(v: number) =>
+                        hide ? '***' : v >= 10000 ? `${(v / 10000).toFixed(1)}w` : `${v}`
+                      }
+                    />
+                    <Tooltip
+                      contentStyle={{
+                        borderRadius: '12px',
+                        border: '1px solid #e2e8f0',
+                        fontSize: '12px',
+                      }}
+                      formatter={(val: number) => [formatMoney(val, 'CNY', { hide }), '总资产']}
+                      labelFormatter={(label, payload) => `日期：${payload?.[0]?.payload?.fullDate || label}`}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="portfolioValue"
+                      name="总资产"
+                      stroke="#0284c7"
+                      strokeWidth={2.2}
+                      fill="url(#wealthGrad)"
+                    />
+                  </AreaChart>
+                )}
+              </ResponsiveContainer>
+            ) : (
+              <div className="h-full flex items-center justify-center text-xs text-slate-400">
+                当前时间区间暂无历史快照，定时同步运行后会自动累计每日曲线
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-xs">
+          <div className="flex items-center gap-2 mb-1">
+            <Layers className="w-4 h-4 text-slate-700" />
+            <h2 className="text-sm font-semibold text-slate-900">底层资产穿透</h2>
+          </div>
+          <p className="text-[11px] text-slate-400 mb-3">
+            跨平台合并同类敞口（如支付宝纳指 QDII + Schwab 美股、川财/国泰海通 + 诚奇500）
+          </p>
+
+          {summary.byUnderlying.length > 0 ? (
+            <>
+              <div className="h-44 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={summary.byUnderlying}
+                      dataKey="valueCny"
+                      nameKey="label"
+                      cx="50%"
+                      cy="50%"
+                      innerRadius={46}
+                      outerRadius={72}
+                      paddingAngle={2}
+                    >
+                      {summary.byUnderlying.map((entry) => (
+                        <Cell key={entry.key} fill={entry.color} />
+                      ))}
+                    </Pie>
+                    <Tooltip
+                      formatter={(val: number) => formatMoney(val, 'CNY', { hide })}
+                      contentStyle={{ borderRadius: '10px', fontSize: '12px' }}
+                    />
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="space-y-2 mt-2">
+                {summary.byUnderlying.map((item) => (
+                  <div key={item.key} className="flex items-center justify-between text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: item.color }} />
+                      <span className="text-slate-700 truncate">{item.label}</span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-slate-500">{formatMoney(item.valueCny, 'CNY', { hide, compact: true })}</span>
+                      <span className="font-semibold text-slate-900 w-11 text-right">{item.weightPct.toFixed(1)}%</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : (
+            <div className="h-48 flex items-center justify-center text-xs text-slate-400">暂无持仓数据</div>
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-xs">
+          <h2 className="text-sm font-semibold text-slate-900 mb-4">各平台资产分布</h2>
+          {summary.byPlatform.length > 0 ? (
+            <>
+              <div className="h-52 w-full mb-3">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={summary.byPlatform} layout="vertical" margin={{ left: 10, right: 16 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" horizontal={false} />
+                    <XAxis
+                      type="number"
+                      tick={{ fontSize: 11, fill: '#64748b' }}
+                      axisLine={false}
+                      tickLine={false}
+                      tickFormatter={(v: number) => (hide ? '***' : `${(v / 10000).toFixed(0)}w`)}
+                    />
+                    <YAxis
+                      type="category"
+                      dataKey="label"
+                      width={74}
+                      tick={{ fontSize: 11, fill: '#334155' }}
+                      axisLine={false}
+                      tickLine={false}
+                    />
+                    <Tooltip
+                      formatter={(val: number) => [formatMoney(val, 'CNY', { hide }), '平台市值']}
+                      contentStyle={{ borderRadius: '10px', fontSize: '12px' }}
+                    />
+                    <Bar dataKey="valueCny" radius={[0, 6, 6, 0]} barSize={16}>
+                      {summary.byPlatform.map((p) => (
+                        <Cell key={p.key} fill={p.color} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="divide-y divide-slate-100">
+                {summary.byPlatform.map((p) => (
+                  <div key={p.key} className="py-2 flex items-center justify-between text-xs">
+                    <div className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full" style={{ background: p.color }} />
+                      <span className="font-medium text-slate-700">{PLATFORM_META[p.key].label}</span>
+                      <span className="text-[10px] text-slate-400">{p.weightPct.toFixed(1)}%</span>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <span className="text-slate-900 font-medium">{formatMoney(p.valueCny, 'CNY', { hide })}</span>
+                      <span className={`w-20 text-right font-medium ${pnlColorClass(p.pnlCny, scheme)}`}>
+                        {formatMoney(p.pnlCny, 'CNY', { signed: true, hide, compact: true })}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : (
+            <div className="h-44 flex items-center justify-center text-xs text-slate-400">暂无平台数据</div>
+          )}
+        </div>
+
+        <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-xs">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-sm font-semibold text-slate-900">今日波动重点关注</h2>
+            <span className="text-[11px] text-slate-400">点击标的查看对应心得</span>
+          </div>
+          {topMovers.length > 0 ? (
+            <div className="divide-y divide-slate-100">
+              {topMovers.map((h) => (
+                <button
+                  key={h.id}
+                  type="button"
+                  onClick={() => onSelectSymbolNote(h.symbol)}
+                  className="w-full py-2.5 flex items-center justify-between hover:bg-slate-50 rounded-lg px-2 -mx-2 transition text-left cursor-pointer"
+                >
+                  <div className="min-w-0 pr-3">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-sm text-slate-900 truncate">{h.name}</span>
+                      <span className="text-[11px] font-mono text-slate-400">{h.symbol}</span>
+                      {h.isEstimated && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700">估</span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      {PLATFORM_META[h.platform]?.short || h.platform} · 占比 {h.weightPct.toFixed(1)}%
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className={`text-sm font-semibold flex items-center justify-end gap-0.5 ${pnlColorClass(h.dailyPnlCny, scheme)}`}>
+                      {h.dailyPnlCny >= 0 ? <ArrowUpRight className="w-3.5 h-3.5" /> : <ArrowDownRight className="w-3.5 h-3.5" />}
+                      {formatMoney(h.dailyPnlCny, 'CNY', { signed: true, hide })}
+                    </div>
+                    <div className={`text-[11px] ${pnlColorClass(h.changePct, scheme)}`}>
+                      今日 {formatPct(h.changePct)} · 累计 {formatPct(h.totalPnlPct)}
+                    </div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="h-44 flex items-center justify-center text-xs text-slate-400">
+              添加股票、基金或黄金持仓后，这里会展示当日波动排行
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
