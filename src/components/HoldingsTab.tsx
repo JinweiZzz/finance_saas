@@ -9,6 +9,7 @@ import {
   Plus,
   RefreshCcw,
   Search,
+  SlidersHorizontal,
   Trash2,
   Upload,
   Wallet,
@@ -54,6 +55,7 @@ interface HoldingsTabProps {
   ) => Promise<void>;
   onAddCashFlow: (cf: Omit<CashFlow, 'id' | 'created_at'>) => Promise<void>;
   onDeleteCashFlow: (id: string) => Promise<void>;
+  onOpenManualUpdate: (tab?: 'cloud' | 'prices' | 'snapshot') => void;
   onOpenSymbolNotes: (symbol: string, name: string) => void;
 }
 
@@ -88,6 +90,7 @@ export function HoldingsTab({
   onRecordTx,
   onAddCashFlow,
   onDeleteCashFlow,
+  onOpenManualUpdate,
   onOpenSymbolNotes,
 }: HoldingsTabProps) {
   const [platformFilter, setPlatformFilter] = useState<'all' | 'cash' | PlatformKey>('all');
@@ -502,6 +505,14 @@ export function HoldingsTab({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onOpenManualUpdate('prices')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-purple-200 bg-purple-50 hover:bg-purple-100 text-xs font-medium text-purple-700 cursor-pointer"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>手动更新净值/行情</span>
+            </button>
             <button
               type="button"
               onClick={() => setCfOpen(true)}

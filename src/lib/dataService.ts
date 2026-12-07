@@ -1,5 +1,12 @@
 import { supabase } from './supabase';
 import {
+  buildFxMap,
+  computeLiveUnitNav,
+  computeRealizedPnlCny,
+  enrichHoldings,
+  summarizePortfolio,
+} from './calculations';
+import {
   DEMO_CASH_FLOWS,
   DEMO_COMMENTS,
   DEMO_FX_RATES,
@@ -22,6 +29,7 @@ import type {
   MarketQuote,
   NoteComment,
   PortfolioSnapshot,
+  ScopeKey,
   Transaction,
 } from '../types';
 
@@ -427,4 +435,206 @@ export async function triggerGithubQuoteSync(prefs: LocalPreferences): Promise<v
     const txt = await resp.text();
     throw new Error(`触发失败 (${resp.status}): ${txt.slice(0, 200)}`);
   }
+}
+
+
+export async function batchUpdateHoldingPrices(
+  demoMode: boolean,
+  updates: Array<{ holding: Holding; nextPrice: number }>
+): Promise<void> {
+  if (updates.length === 0) return;
+  const nowIso = new Date().toISOString();
+
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    for (const { holding, nextPrice } of updates) {
+      const idx = state.holdings.findIndex((h) => h.id === holding.id);
+      if (idx >= 0) {
+        state.holdings[idx] = {
+          ...state.holdings[idx],
+          manual_price: nextPrice,
+          updated_at: nowIso,
+        };
+      }
+      const qIdx = state.quotes.findIndex((q) => q.symbol.toUpperCase() === holding.symbol.toUpperCase());
+      const prevClose = qIdx >= 0 ? Number(state.quotes[qIdx].price) || nextPrice : nextPrice;
+      const changePct = prevClose > 0 ? Number((((nextPrice - prevClose) / prevClose) * 100).toFixed(4)) : 0;
+      const quoteRow: MarketQuote = {
+        symbol: holding.symbol,
+        market: holding.market,
+        name: holding.name,
+        price: nextPrice,
+        prev_close: prevClose,
+        change_pct: changePct,
+        currency: holding.currency,
+        is_estimated: false,
+        source: holding.market === 'PRIVATE_FUND' ? 'manual_nav' : 'manual',
+        quote_time: nowIso,
+        updated_at: nowIso,
+      };
+      if (qIdx >= 0) state.quotes[qIdx] = quoteRow;
+      else state.quotes.push(quoteRow);
+    }
+    saveDemoState(state);
+    return;
+  }
+
+  for (const { holding, nextPrice } of updates) {
+    const { error: hErr } = await supabase
+      .from('holdings')
+      .update({ manual_price: nextPrice })
+      .eq('id', holding.id);
+    if (hErr) throw new Error(hErr.message);
+  }
+
+  const quoteRows = updates.map(({ holding, nextPrice }) => ({
+    symbol: holding.symbol,
+    market: holding.market,
+    name: holding.name,
+    price: nextPrice,
+    prev_close: nextPrice,
+    change_pct: 0,
+    currency: holding.currency,
+    is_estimated: false,
+    source: holding.market === 'PRIVATE_FUND' ? 'manual_nav' : 'manual',
+    quote_time: nowIso,
+  }));
+
+  const { error: qErr } = await supabase
+    .from('market_quotes')
+    .upsert(quoteRows, { onConflict: 'symbol' });
+  if (qErr) throw new Error(qErr.message);
+}
+
+export async function saveManualSnapshotNow(
+  demoMode: boolean,
+  params: {
+    holdings: Holding[];
+    quotes: MarketQuote[];
+    fxRates: FxRate[];
+    snapshots: PortfolioSnapshot[];
+    cashFlows: CashFlow[];
+    transactions: Transaction[];
+    todayDate: string;
+  }
+): Promise<PortfolioSnapshot[]> {
+  const fxMap = buildFxMap(params.fxRates);
+  const scopes: ScopeKey[] = ['all', 'me', 'partner', 'joint'];
+
+  const built: PortfolioSnapshot[] = scopes.map((scope) => {
+    const enriched = enrichHoldings(params.holdings, params.quotes, params.fxRates, scope);
+    const summary = summarizePortfolio(enriched);
+    const realizedPnlCny = computeRealizedPnlCny(params.transactions, scope);
+    const totalPnlCny = summary.totalPnlCny + realizedPnlCny;
+
+    const unitNav = computeLiveUnitNav({
+      snapshots: params.snapshots,
+      cashFlows: params.cashFlows,
+      scope,
+      todayDate: params.todayDate,
+      totalValueCny: summary.totalValueCny,
+      totalCostCny: summary.totalCostCny,
+      realizedPnlCny,
+    });
+    const netShares = unitNav > 0 ? summary.totalValueCny / unitNav : 0;
+
+    // Sum net external cashflows since latest strictly-earlier snapshot
+    const earlier = params.snapshots
+      .filter((sn) => sn.scope === scope && sn.snapshot_date < params.todayDate && (Number(sn.total_value_cny) || 0) > 0)
+      .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date));
+    const prevDate = earlier.length > 0 ? earlier[earlier.length - 1].snapshot_date : '';
+    let netCfCny = 0;
+    if (prevDate) {
+      for (const cf of params.cashFlows) {
+        if (!(prevDate < cf.flow_date && cf.flow_date <= params.todayDate)) continue;
+        if (scope !== 'all' && cf.owner !== scope) continue;
+        const amt = Math.abs(Number(cf.amount_cny) || 0);
+        netCfCny += cf.flow_type === 'withdraw' ? -amt : amt;
+      }
+    }
+
+    const byPlatform: Record<string, number> = {};
+    for (const p of summary.byPlatform) byPlatform[p.key] = Number(p.valueCny.toFixed(2));
+    const byUnderlying: Record<string, number> = {};
+    for (const u of summary.byUnderlying) byUnderlying[u.key] = Number(u.valueCny.toFixed(2));
+
+    return {
+      snapshot_date: params.todayDate,
+      scope,
+      total_value_cny: Number(summary.totalValueCny.toFixed(2)),
+      total_cost_cny: Number(summary.totalCostCny.toFixed(2)),
+      total_pnl_cny: Number(totalPnlCny.toFixed(2)),
+      daily_pnl_cny: Number(summary.dailyPnlCny.toFixed(2)),
+      return_pct: Number(((unitNav - 1) * 100).toFixed(4)),
+      unit_nav: Number(unitNav.toFixed(6)),
+      net_shares: Number(netShares.toFixed(6)),
+      net_cashflow_cny: Number(netCfCny.toFixed(2)),
+      realized_pnl_cny: Number(realizedPnlCny.toFixed(2)),
+      usd_cny_rate: Number((fxMap.USD_CNY || 7.25).toFixed(6)),
+      breakdown: {
+        by_platform: byPlatform,
+        by_underlying: byUnderlying,
+      },
+    };
+  });
+
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    for (const row of built) {
+      const idx = state.snapshots.findIndex(
+        (sn) => sn.snapshot_date === row.snapshot_date && sn.scope === row.scope
+      );
+      if (idx >= 0) state.snapshots[idx] = row;
+      else state.snapshots.push(row);
+    }
+    saveDemoState(state);
+    return built;
+  }
+
+  let { error } = await supabase
+    .from('portfolio_snapshots')
+    .upsert(built, { onConflict: 'snapshot_date,scope' });
+
+  if (error && (error.message.includes('unit_nav') || error.message.includes('realized_pnl_cny'))) {
+    const legacy = built.map(({ unit_nav: _u, net_shares: _ns, net_cashflow_cny: _cf, realized_pnl_cny: _r, ...rest }) => rest);
+    const retry = await supabase
+      .from('portfolio_snapshots')
+      .upsert(legacy, { onConflict: 'snapshot_date,scope' });
+    error = retry.error;
+  }
+  if (error) throw new Error(error.message);
+  return built;
+}
+
+export interface GithubSyncRunInfo {
+  id: number;
+  status: string;
+  conclusion: string | null;
+  created_at: string;
+  updated_at: string;
+  html_url: string;
+}
+
+export async function fetchLatestGithubSyncRun(prefs: LocalPreferences): Promise<GithubSyncRunInfo | null> {
+  if (!prefs.syncRepo.trim() || !prefs.syncToken.trim()) return null;
+  const workflow = prefs.syncWorkflow.trim() || 'sync-quotes.yml';
+  const url = `https://api.github.com/repos/${prefs.syncRepo.trim()}/actions/workflows/${workflow}/runs?per_page=1`;
+  const resp = await fetch(url, {
+    headers: {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${prefs.syncToken.trim()}`,
+    },
+  });
+  if (!resp.ok) return null;
+  const data = await resp.json();
+  const run = data?.workflow_runs?.[0];
+  if (!run) return null;
+  return {
+    id: run.id,
+    status: run.status,
+    conclusion: run.conclusion,
+    created_at: run.created_at,
+    updated_at: run.updated_at,
+    html_url: run.html_url,
+  };
 }

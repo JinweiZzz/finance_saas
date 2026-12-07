@@ -15,14 +15,17 @@ import { buildFxMap, enrichHoldings, summarizePortfolio } from './lib/calculatio
 import {
   addCashFlow,
   addNoteComment,
+  batchUpdateHoldingPrices,
   deleteCashFlow,
   deleteHolding,
   deleteNote,
+  fetchLatestGithubSyncRun,
   fetchWorkspaceData,
   loadLocalPrefs,
   recordTransactionAndAdjustHolding,
   resetDemoState,
   saveLocalPrefs,
+  saveManualSnapshotNow,
   triggerGithubQuoteSync,
   updateAppSettings,
   upsertFxRate,
@@ -36,6 +39,7 @@ import { OverviewTab } from './components/OverviewTab';
 import { HoldingsTab } from './components/HoldingsTab';
 import { JournalTab } from './components/JournalTab';
 import { SettingsTab } from './components/SettingsTab';
+import { ManualUpdateModal, type ManualUpdateTab } from './components/ManualUpdateModal';
 
 type TabKey = 'overview' | 'holdings' | 'journal' | 'settings';
 
@@ -54,6 +58,9 @@ export default function App() {
   const [data, setData] = useState<WorkspaceData | null>(null);
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [syncStatusText, setSyncStatusText] = useState<string | null>(null);
+  const [manualModalOpen, setManualModalOpen] = useState(false);
+  const [manualModalTab, setManualModalTab] = useState<ManualUpdateTab>('cloud');
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -142,16 +149,93 @@ export default function App() {
     return sorted[sorted.length - 1];
   }, [data?.quotes]);
 
-  async function handleTriggerSync() {
+  function openManualUpdate(initialTab: ManualUpdateTab = 'cloud') {
+    setManualModalTab(initialTab);
+    setManualModalOpen(true);
+  }
+
+  async function handleTriggerSync(overridePrefs?: LocalPreferences) {
+    const activePrefs = overridePrefs || prefs;
+    const prevTimestamp = lastQuoteUpdatedAt || '';
+    const triggeredAtMs = Date.now();
     setSyncing(true);
+    setSyncStatusText('正在通知云端同步任务...');
     try {
-      await triggerGithubQuoteSync(prefs);
-      showToast('已触发行情刷新，约 20~30 秒后点刷新即可看到最新数据');
+      await triggerGithubQuoteSync(activePrefs);
+      showToast('已触发云端行情同步，正在自动等待结果...');
+      setSyncStatusText('已触发云端任务，等待执行完成...');
+
+      // Auto-poll for up to 75 seconds so user does not need to manually refresh
+      const maxAttempts = 15;
+      let finished = false;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        await new Promise((r) => setTimeout(r, 5000));
+        const elapsed = Math.round((Date.now() - triggeredAtMs) / 1000);
+        setSyncStatusText(`云端同步中（已等待 ${elapsed}s）...`);
+
+        const run = await fetchLatestGithubSyncRun(activePrefs).catch(() => null);
+        if (run && new Date(run.created_at).getTime() >= triggeredAtMs - 15000) {
+          if (run.status === 'completed') {
+            await reload();
+            if (run.conclusion === 'success') {
+              setSyncStatusText(`同步成功（耗时 ${elapsed}s），数据已自动刷新`);
+              showToast('云端行情与快照同步完成，已自动刷新');
+            } else {
+              setSyncStatusText(`云端任务结束（${run.conclusion || '异常'}），请前往 GitHub Actions 查看`);
+              showToast(`云端同步结束：${run.conclusion || '请查看日志'}`);
+            }
+            finished = true;
+            break;
+          }
+        }
+
+        // Also check directly if quotes updated in Supabase
+        if (attempt % 2 === 0) {
+          const fresh = await fetchWorkspaceData(demoMode).catch(() => null);
+          if (fresh) {
+            const latestFresh = [...fresh.quotes]
+              .map((q) => q.updated_at || q.quote_time || '')
+              .filter(Boolean)
+              .sort()
+              .pop();
+            if (latestFresh && latestFresh > prevTimestamp) {
+              setData(fresh);
+              setSyncStatusText(`同步完成（耗时 ${elapsed}s），数据已自动刷新`);
+              showToast('最新行情已自动同步到位');
+              finished = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!finished) {
+        await reload();
+        setSyncStatusText('云端仍在后台同步，稍后可点右上角刷新查看');
+      }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '同步触发失败');
+      const msg = err instanceof Error ? err.message : '同步触发失败';
+      setSyncStatusText(msg);
+      showToast(msg);
     } finally {
       setSyncing(false);
     }
+  }
+
+  async function handleSaveSnapshotNow() {
+    if (!data) return;
+    const todayStr = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+    await saveManualSnapshotNow(demoMode, {
+      holdings: data.holdings,
+      quotes: data.quotes,
+      fxRates: data.fxRates,
+      snapshots: data.snapshots,
+      cashFlows: data.cashFlows,
+      transactions: data.transactions,
+      todayDate: todayStr,
+    });
+    await reload();
+    showToast('今日连续净值快照已保存');
   }
 
   async function handleSignOut() {
@@ -316,8 +400,10 @@ export default function App() {
               setSymbolNoteFilter(sym);
               setTab('journal');
             }}
-            onTriggerSync={prefs.syncRepo && prefs.syncToken ? handleTriggerSync : undefined}
+            onOpenManualUpdate={openManualUpdate}
+            onTriggerSync={prefs.syncRepo && prefs.syncToken ? () => void handleTriggerSync() : undefined}
             syncing={syncing}
+            syncStatusText={syncStatusText}
           />
         )}
 
@@ -356,6 +442,7 @@ export default function App() {
               await reload();
               showToast('出入金记录已删除');
             }}
+            onOpenManualUpdate={openManualUpdate}
             onOpenSymbolNotes={(sym) => {
               setSymbolNoteFilter(sym);
               setTab('journal');
@@ -407,7 +494,7 @@ export default function App() {
               await reload();
             }}
             onUpdatePrefs={handleUpdatePrefs}
-            onTriggerSync={handleTriggerSync}
+            onTriggerSync={() => handleTriggerSync()}
             onResetDemo={
               demoMode
                 ? () => {
@@ -420,6 +507,47 @@ export default function App() {
           />
         )}
       </main>
+
+      <ManualUpdateModal
+        open={manualModalOpen}
+        initialTab={manualModalTab}
+        onClose={() => setManualModalOpen(false)}
+        allEnrichedHoldings={allEnrichedHoldings}
+        fxRates={data.fxRates}
+        settings={data.settings}
+        prefs={prefs}
+        lastQuoteUpdatedAt={lastQuoteUpdatedAt}
+        syncing={syncing}
+        syncStatusText={syncStatusText}
+        onUpdatePrefs={handleUpdatePrefs}
+        onTriggerCloudSync={handleTriggerSync}
+        onBatchSavePrices={async (updates, alsoSaveSnapshot) => {
+          await batchUpdateHoldingPrices(demoMode, updates);
+          const fresh = await fetchWorkspaceData(demoMode);
+          setData(fresh);
+          if (alsoSaveSnapshot) {
+            const todayStr = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+            await saveManualSnapshotNow(demoMode, {
+              holdings: fresh.holdings,
+              quotes: fresh.quotes,
+              fxRates: fresh.fxRates,
+              snapshots: fresh.snapshots,
+              cashFlows: fresh.cashFlows,
+              transactions: fresh.transactions,
+              todayDate: todayStr,
+            });
+            await reload();
+          }
+          showToast(`已批量更新 ${updates.length} 项净值/单价`);
+        }}
+        onSaveFxRates={async (usd, hkd) => {
+          await upsertFxRate(demoMode, 'USD_CNY', usd);
+          await upsertFxRate(demoMode, 'HKD_CNY', hkd);
+          await reload();
+          showToast('汇率已更新');
+        }}
+        onSaveSnapshotNow={handleSaveSnapshotNow}
+      />
 
       <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 grid grid-cols-4 px-2 py-1.5">
         {navItems.map((item) => {

@@ -17,7 +17,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowDownRight, ArrowUpRight, Calendar, Layers, RefreshCw, TrendingUp, Wallet } from 'lucide-react';
+import { ArrowDownRight, ArrowUpRight, Calendar, Layers, RefreshCw, SlidersHorizontal, TrendingUp, Wallet } from 'lucide-react';
 import {
   buildComparisonSeries,
   computeLiveUnitNav,
@@ -56,8 +56,10 @@ interface OverviewTabProps {
   usdCnyRate: number;
   lastQuoteUpdatedAt?: string;
   onSelectSymbolNote: (symbol: string) => void;
+  onOpenManualUpdate: (tab?: 'cloud' | 'prices' | 'snapshot') => void;
   onTriggerSync?: () => void;
   syncing?: boolean;
+  syncStatusText?: string | null;
 }
 
 const PRESETS: { key: TimeframePreset; label: string }[] = [
@@ -84,8 +86,10 @@ export function OverviewTab({
   usdCnyRate,
   lastQuoteUpdatedAt,
   onSelectSymbolNote,
+  onOpenManualUpdate,
   onTriggerSync,
   syncing,
+  syncStatusText,
 }: OverviewTabProps) {
   const todayStr = useMemo(
     () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }),
@@ -254,29 +258,44 @@ export function OverviewTab({
         </div>
 
         <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-xs flex flex-col justify-between">
-          <div className="flex items-center justify-between text-xs text-slate-500">
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
             <span>行情同步状态</span>
-            {onTriggerSync && (
+            <div className="flex items-center gap-1.5">
+              {onTriggerSync && (
+                <button
+                  type="button"
+                  onClick={onTriggerSync}
+                  disabled={syncing}
+                  className="inline-flex items-center gap-1 text-sky-600 hover:text-sky-700 font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                  <span>{syncing ? '同步中' : '立即同步'}</span>
+                </button>
+              )}
               <button
                 type="button"
-                onClick={onTriggerSync}
-                disabled={syncing}
-                className="inline-flex items-center gap-1 text-sky-600 hover:text-sky-700 font-medium cursor-pointer disabled:opacity-50"
+                onClick={() => onOpenManualUpdate('cloud')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium cursor-pointer"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                <span>{syncing ? '触发中' : '立即同步'}</span>
+                <SlidersHorizontal className="w-3 h-3" />
+                <span>手动更新</span>
               </button>
-            )}
+            </div>
           </div>
-          <div className="mt-2 text-sm font-semibold text-slate-800">
-            {lastQuoteUpdatedAt
-              ? new Date(lastQuoteUpdatedAt).toLocaleString('zh-CN', {
-                  month: '2-digit',
-                  day: '2-digit',
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })
-              : '等待首次行情同步'}
+          <div className="mt-2">
+            <div className="text-sm font-semibold text-slate-800">
+              {lastQuoteUpdatedAt
+                ? new Date(lastQuoteUpdatedAt).toLocaleString('zh-CN', {
+                    month: '2-digit',
+                    day: '2-digit',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })
+                : '等待首次行情同步'}
+            </div>
+            {syncStatusText && (
+              <div className="text-[11px] text-sky-600 mt-0.5 truncate">{syncStatusText}</div>
+            )}
           </div>
           <div className="mt-2 flex flex-wrap gap-1.5">
             {summary.byOwner.map((item) => (
