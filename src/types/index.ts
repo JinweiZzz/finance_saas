@@ -88,7 +88,21 @@ export interface Transaction {
   price: number;
   fee: number;
   currency: CurrencyCode;
+  realized_pnl_cny?: number;
   thesis?: string;
+  created_at?: string;
+}
+
+export interface CashFlow {
+  id: string;
+  owner: OwnerKey;
+  platform: PlatformKey;
+  flow_type: 'deposit' | 'withdraw';
+  flow_date: string;
+  amount: number;
+  currency: CurrencyCode;
+  amount_cny: number;
+  note?: string;
   created_at?: string;
 }
 
@@ -121,6 +135,10 @@ export interface PortfolioSnapshot {
   total_pnl_cny: number;
   daily_pnl_cny: number;
   return_pct: number;
+  unit_nav?: number | null;
+  net_shares?: number | null;
+  net_cashflow_cny?: number | null;
+  realized_pnl_cny?: number | null;
   usd_cny_rate?: number;
   breakdown?: {
     by_platform?: Record<string, number>;

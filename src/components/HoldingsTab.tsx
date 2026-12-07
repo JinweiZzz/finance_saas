@@ -1,6 +1,9 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import {
+  ArrowDownCircle,
   ArrowLeftRight,
+  ArrowUpCircle,
+  Banknote,
   BookOpen,
   Edit3,
   Plus,
@@ -8,6 +11,7 @@ import {
   Search,
   Trash2,
   Upload,
+  Wallet,
   X,
 } from 'lucide-react';
 import {
@@ -17,6 +21,7 @@ import {
 } from '../lib/calculations';
 import type {
   AppSettings,
+  CashFlow,
   CurrencyCode,
   EnrichedHolding,
   Holding,
@@ -24,23 +29,31 @@ import type {
   MarketType,
   OwnerKey,
   PlatformKey,
+  ScopeKey,
   UnderlyingClass,
 } from '../types';
 import { MARKET_META, PLATFORM_META, PLATFORM_ORDER, UNDERLYING_META } from '../types';
 import { ImportModal } from './ImportModal';
+import { TextRebalanceBar } from './TextRebalanceBar';
 import type { ParsedHoldingCandidate } from '../lib/parsers';
 
 interface HoldingsTabProps {
+  scope: ScopeKey;
   holdings: EnrichedHolding[];
+  allEnrichedHoldings: EnrichedHolding[];
   allRawHoldings: Holding[];
+  cashFlows: CashFlow[];
+  fxMap: Record<string, number>;
   settings: AppSettings;
   prefs: LocalPreferences;
   onSaveHolding: (holding: Omit<Holding, 'id'> & { id?: string }) => Promise<void>;
   onDeleteHolding: (id: string) => Promise<void>;
   onRecordTx: (
-    holding: Holding,
+    holding: EnrichedHolding,
     tx: { tx_type: 'buy' | 'sell' | 'dividend' | 'adjust'; tx_date: string; shares: number; price: number; fee: number; thesis: string }
   ) => Promise<void>;
+  onAddCashFlow: (cf: Omit<CashFlow, 'id' | 'created_at'>) => Promise<void>;
+  onDeleteCashFlow: (id: string) => Promise<void>;
   onOpenSymbolNotes: (symbol: string, name: string) => void;
 }
 
@@ -62,16 +75,22 @@ const EMPTY_FORM = {
 };
 
 export function HoldingsTab({
+  scope,
   holdings,
+  allEnrichedHoldings,
   allRawHoldings,
+  cashFlows,
+  fxMap,
   settings,
   prefs,
   onSaveHolding,
   onDeleteHolding,
   onRecordTx,
+  onAddCashFlow,
+  onDeleteCashFlow,
   onOpenSymbolNotes,
 }: HoldingsTabProps) {
-  const [platformFilter, setPlatformFilter] = useState<'all' | PlatformKey>('all');
+  const [platformFilter, setPlatformFilter] = useState<'all' | 'cash' | PlatformKey>('all');
   const [search, setSearch] = useState('');
   const [showImport, setShowImport] = useState(false);
 
@@ -89,6 +108,28 @@ export function HoldingsTab({
     thesis: '',
   });
 
+  const [cfOpen, setCfOpen] = useState(false);
+  const [cfForm, setCfForm] = useState({
+    flow_type: 'deposit' as 'deposit' | 'withdraw',
+    owner: 'me' as OwnerKey,
+    platform: 'chuancai' as PlatformKey,
+    flow_date: new Date().toISOString().slice(0, 10),
+    amount: '',
+    currency: 'CNY' as CurrencyCode,
+    note: '',
+  });
+
+  const [cashModalOpen, setCashModalOpen] = useState(false);
+  const [cashForm, setCashForm] = useState({
+    id: '',
+    owner: 'me' as OwnerKey,
+    platform: 'other' as PlatformKey,
+    currency: 'CNY' as CurrencyCode,
+    name: '现金 (CNY)',
+    amount: '',
+    note: '',
+  });
+
   const hide = prefs.hideAmounts;
   const scheme = prefs.colorScheme;
 
@@ -98,11 +139,99 @@ export function HoldingsTab({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return holdings.filter((h) => {
-      if (platformFilter !== 'all' && h.platform !== platformFilter) return false;
+      if (platformFilter === 'cash') {
+        if (h.market !== 'CASH' && h.underlying_class !== 'CASH') return false;
+      } else if (platformFilter !== 'all' && h.platform !== platformFilter) {
+        return false;
+      }
       if (q && !h.symbol.toLowerCase().includes(q) && !h.name.toLowerCase().includes(q)) return false;
       return true;
     });
   }, [holdings, platformFilter, search]);
+
+  const cashCards = useMemo(() => {
+    const owners: OwnerKey[] = scope === 'all' ? ['me', 'partner', 'joint'] : [scope];
+    return owners.map((ownerKey) => {
+      const items = allEnrichedHoldings.filter(
+        (h) => h.owner === ownerKey && (h.market === 'CASH' || h.underlying_class === 'CASH')
+      );
+      const totalCny = items.reduce((sum, item) => sum + item.marketValueCny, 0);
+      return {
+        owner: ownerKey,
+        label: ownerLabel(ownerKey),
+        totalCny,
+        items,
+      };
+    });
+  }, [allEnrichedHoldings, scope, settings]);
+
+  function openCashModal(ownerKey: OwnerKey, existing?: EnrichedHolding) {
+    if (existing) {
+      setCashForm({
+        id: existing.id,
+        owner: existing.owner,
+        platform: existing.platform,
+        currency: existing.currency,
+        name: existing.name,
+        amount: String(existing.shares),
+        note: existing.notes || '',
+      });
+    } else {
+      const defaultCash = allEnrichedHoldings.find(
+        (h) => h.owner === ownerKey && h.market === 'CASH' && h.currency === 'CNY' && h.platform === 'other'
+      );
+      setCashForm({
+        id: defaultCash?.id || '',
+        owner: ownerKey,
+        platform: defaultCash?.platform || 'other',
+        currency: defaultCash?.currency || 'CNY',
+        name: defaultCash?.name || '现金 (CNY)',
+        amount: defaultCash ? String(defaultCash.shares) : '',
+        note: defaultCash?.notes || '',
+      });
+    }
+    setCashModalOpen(true);
+  }
+
+  async function handleSaveCash(e: FormEvent) {
+    e.preventDefault();
+    const amt = Number(cashForm.amount);
+    if (!Number.isFinite(amt) || amt < 0) return;
+    setSaving(true);
+    try {
+      const sym = `CASH_${cashForm.currency}`;
+      const matchedExisting =
+        cashForm.id ||
+        allRawHoldings.find(
+          (h) =>
+            h.owner === cashForm.owner &&
+            h.platform === cashForm.platform &&
+            h.market === 'CASH' &&
+            h.currency === cashForm.currency
+        )?.id;
+
+      await onSaveHolding({
+        id: matchedExisting || undefined,
+        owner: cashForm.owner,
+        platform: cashForm.platform,
+        symbol: sym,
+        name: cashForm.name.trim() || `现金 (${cashForm.currency})`,
+        market: 'CASH',
+        underlying_class: 'CASH',
+        currency: cashForm.currency,
+        shares: Number(amt.toFixed(2)),
+        avg_cost: 1,
+        manual_price: 1,
+        quote_symbol: sym,
+        tags: ['现金储备'],
+        notes: cashForm.note.trim(),
+        is_active: amt > 0,
+      });
+      setCashModalOpen(false);
+    } finally {
+      setSaving(false);
+    }
+  }
 
   function openNew() {
     setForm({ ...EMPTY_FORM });
@@ -234,8 +363,132 @@ export function HoldingsTab({
     }
   }
 
+  async function handleSubmitCashFlow(e: FormEvent) {
+    e.preventDefault();
+    const amt = Number(cfForm.amount);
+    if (!Number.isFinite(amt) || amt <= 0) return;
+    const rate = cfForm.currency === 'CNY' ? 1 : fxMap[`${cfForm.currency}_CNY`] || 1;
+    setSaving(true);
+    try {
+      await onAddCashFlow({
+        owner: cfForm.owner,
+        platform: cfForm.platform,
+        flow_type: cfForm.flow_type,
+        flow_date: cfForm.flow_date,
+        amount: amt,
+        currency: cfForm.currency,
+        amount_cny: Number((amt * rate).toFixed(2)),
+        note: cfForm.note.trim(),
+      });
+      setCfOpen(false);
+      setCfForm({
+        flow_type: 'deposit',
+        owner: 'me',
+        platform: 'chuancai',
+        flow_date: new Date().toISOString().slice(0, 10),
+        amount: '',
+        currency: 'CNY',
+        note: '',
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
     <div className="space-y-4">
+      <TextRebalanceBar
+        allEnrichedHoldings={allEnrichedHoldings}
+        settings={settings}
+        prefs={prefs}
+        fxMap={fxMap}
+        onSaveHolding={onSaveHolding}
+        onRecordTx={onRecordTx}
+        onAddCashFlow={onAddCashFlow}
+      />
+
+      <div className="rounded-2xl bg-white border border-slate-200/80 p-4 shadow-xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Banknote className="w-4 h-4 text-emerald-600" />
+            <h3 className="text-sm font-semibold text-slate-900">双人现金账户（活期 / 货基 / 券商可用资金）</h3>
+          </div>
+          <span className="text-[11px] text-slate-400">
+            每人独立维护现金余额，自动计入总资产与底层「现金」占比
+          </span>
+        </div>
+
+        <div className={`grid grid-cols-1 ${cashCards.length >= 3 ? 'md:grid-cols-3' : cashCards.length === 2 ? 'md:grid-cols-2' : ''} gap-3`}>
+          {cashCards.map((card) => (
+            <div
+              key={card.owner}
+              className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 flex flex-col justify-between gap-2.5"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-semibold text-slate-900">{card.label}</span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 font-medium">
+                      现金
+                    </span>
+                  </div>
+                  <div className="mt-1.5 text-lg font-bold tracking-tight text-slate-900">
+                    {formatMoney(card.totalCny, 'CNY', { hide })}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openCashModal(card.owner)}
+                  className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-[11px] font-medium text-slate-700 cursor-pointer shrink-0"
+                >
+                  {card.items.length > 0 ? '更新现金' : '+ 设置现金'}
+                </button>
+              </div>
+
+              {card.items.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {card.items.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => openCashModal(card.owner, item)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-slate-200/80 hover:border-sky-300 text-[11px] text-slate-600 cursor-pointer"
+                    >
+                      <span>{item.platform === 'other' ? item.name : `${PLATFORM_META[item.platform]?.short}·${item.currency}`}</span>
+                      <span className="font-semibold text-slate-900">
+                        {formatMoney(item.marketValueNative, item.currency, { hide })}
+                      </span>
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCashForm({
+                        id: '',
+                        owner: card.owner,
+                        platform: 'other',
+                        currency: 'USD',
+                        name: '现金 (USD)',
+                        amount: '',
+                        note: '',
+                      });
+                      setCashModalOpen(true);
+                    }}
+                    className="px-2 py-0.5 rounded-md border border-dashed border-slate-300 hover:border-slate-400 text-[11px] text-slate-500 cursor-pointer"
+                  >
+                    + 加外币/分平台现金
+                  </button>
+                </div>
+              ) : (
+                <div className="text-[11px] text-slate-400">
+                  暂未登记现金，点右上角可快速填入活期或可用资金余额
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+
       <div className="rounded-2xl bg-white border border-slate-200/80 p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="relative">
@@ -248,7 +501,15 @@ export function HoldingsTab({
             />
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCfOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-sky-200 bg-sky-50 hover:bg-sky-100 text-xs font-medium text-sky-700 cursor-pointer"
+            >
+              <Wallet className="w-3.5 h-3.5" />
+              <span>记一笔出入金</span>
+            </button>
             <button
               type="button"
               onClick={() => setShowImport(true)}
@@ -294,6 +555,17 @@ export function HoldingsTab({
               {PLATFORM_META[p].short}
             </button>
           ))}
+          <button
+            type="button"
+            onClick={() => setPlatformFilter('cash')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
+              platformFilter === 'cash'
+                ? 'bg-emerald-600 text-white'
+                : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+            }`}
+          >
+            现金
+          </button>
         </div>
       </div>
 
@@ -461,6 +733,80 @@ export function HoldingsTab({
         </div>
       </div>
 
+      <div className="rounded-2xl bg-white border border-slate-200/80 p-4 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">外部出入金记录（用于保持收益曲线连续）</h3>
+            <p className="text-[11px] text-slate-500">
+              账户内换股、止盈买别的基金、跨平台倒腾无需记录；仅当发工资转入新资金或提现消费时登记一笔，收益曲线即按基金净值法自动消除资金进出干扰。
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCfOpen(true)}
+            className="text-xs font-medium text-sky-600 hover:text-sky-700 cursor-pointer"
+          >
+            + 登记外部出入金
+          </button>
+        </div>
+
+        {cashFlows.length > 0 ? (
+          <div className="divide-y divide-slate-100 text-xs">
+            {cashFlows.slice(0, 10).map((cf) => {
+              const isDeposit = cf.flow_type === 'deposit';
+              const pMeta = PLATFORM_META[cf.platform] || PLATFORM_META.other;
+              return (
+                <div key={cf.id} className="py-2 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {isDeposit ? (
+                      <ArrowDownCircle className="w-4 h-4 text-sky-600 shrink-0" />
+                    ) : (
+                      <ArrowUpCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                    )}
+                    <span className="font-mono text-slate-500">{cf.flow_date}</span>
+                    <span className={`px-1.5 py-0.5 rounded font-medium ${isDeposit ? 'bg-sky-50 text-sky-700' : 'bg-amber-50 text-amber-700'}`}>
+                      {isDeposit ? '外部转入' : '提现出金'}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                      {ownerLabel(cf.owner)}
+                    </span>
+                    <span className="text-slate-500">{pMeta.short}</span>
+                    {cf.note && <span className="text-slate-400 truncate max-w-[200px]">· {cf.note}</span>}
+                  </div>
+                  <div className="flex items-center gap-3 shrink-0">
+                    <span className="font-semibold text-slate-900">
+                      {isDeposit ? '+' : '-'}
+                      {formatMoney(cf.amount_cny, 'CNY', { hide })}
+                      {cf.currency !== 'CNY' && !hide && (
+                        <span className="ml-1 text-[11px] font-normal text-slate-400">
+                          ({formatMoney(cf.amount, cf.currency)})
+                        </span>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      title="删除出入金记录"
+                      onClick={() => {
+                        if (window.confirm('确定删除这条出入金记录吗？')) {
+                          void onDeleteCashFlow(cf.id);
+                        }
+                      }}
+                      className="p-1 rounded-lg hover:bg-rose-50 text-slate-400 hover:text-rose-500 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="text-xs text-slate-400 py-2">
+            暂无外部出入金记录。日常内部调仓直接改持仓或点每行右侧「记一笔买卖」即可，收益会自动连贯累计。
+          </div>
+        )}
+      </div>
+
       {editOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
           <form
@@ -522,11 +868,16 @@ export function HoldingsTab({
                   value={form.market}
                   onChange={(e) => {
                     const m = e.target.value as MarketType;
+                    const nextCur = MARKET_META[m].defaultCurrency;
                     setForm({
                       ...form,
                       market: m,
-                      currency: MARKET_META[m].defaultCurrency,
+                      currency: nextCur,
                       underlying_class: MARKET_META[m].defaultUnderlying,
+                      symbol: m === 'CASH' && !form.symbol ? `CASH_${nextCur}` : form.symbol,
+                      name: m === 'CASH' && !form.name ? `现金 (${nextCur})` : form.name,
+                      avg_cost: m === 'CASH' && !form.avg_cost ? '1' : form.avg_cost,
+                      manual_price: m === 'CASH' && !form.manual_price ? '1' : form.manual_price,
                     });
                   }}
                   className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
@@ -732,6 +1083,38 @@ export function HoldingsTab({
                   />
                 </div>
               </div>
+              {(txForm.tx_type === 'sell' || txForm.tx_type === 'dividend') && Number(txForm.shares) > 0 && Number(txForm.price) > 0 && (
+                <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3 py-2 text-[11px] text-slate-600">
+                  {txForm.tx_type === 'sell' ? (
+                    <>
+                      预计永久计入「已落袋收益」：
+                      <span className="font-semibold text-slate-900 ml-1">
+                        {formatMoney(
+                          ((Number(txForm.price) - txHolding.avg_cost) *
+                            Math.min(txHolding.shares, Number(txForm.shares)) -
+                            (Number(txForm.fee) || 0)) *
+                            txHolding.fxRateToCny,
+                          'CNY',
+                          { signed: true, hide }
+                        )}
+                      </span>
+                      （即使全部清仓，累计收益与曲线也不会归零）
+                    </>
+                  ) : (
+                    <>
+                      预计永久计入「已落袋分红」：
+                      <span className="font-semibold text-slate-900 ml-1">
+                        {formatMoney(
+                          (Number(txForm.shares) * Number(txForm.price) - (Number(txForm.fee) || 0)) *
+                            txHolding.fxRateToCny,
+                          'CNY',
+                          { signed: true, hide }
+                        )}
+                      </span>
+                    </>
+                  )}
+                </div>
+              )}
               <div>
                 <label className="block text-slate-600 mb-1">本次操作一句话逻辑</label>
                 <input
@@ -748,6 +1131,270 @@ export function HoldingsTab({
               </button>
               <button type="submit" disabled={saving} className="px-4 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-medium cursor-pointer">
                 {saving ? '记录中...' : '确认入账'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {cfOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+          <form onSubmit={handleSubmitCashFlow} className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">登记外部出入金</h3>
+                <p className="text-[11px] text-slate-500">基金净值法自动按当日净值增减份额，收益曲线不跳变</p>
+              </div>
+              <button type="button" onClick={() => setCfOpen(false)} className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer">
+                <X className="w-4 h-4 text-slate-500" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <div className="rounded-xl bg-sky-50 border border-sky-100 px-3 py-2 text-[11px] text-sky-800 leading-relaxed">
+                提示：卖掉 A 股去买美股、或支付宝赎回转去京东买黄金属于<b>内部调仓</b>，不需要记这里；只有银行卡新转入投资资金或提现消费时才记一笔。
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 mb-1">资金方向</label>
+                  <select
+                    value={cfForm.flow_type}
+                    onChange={(e) => setCfForm({ ...cfForm, flow_type: e.target.value as 'deposit' | 'withdraw' })}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
+                  >
+                    <option value="deposit">外部转入新资金 (+)</option>
+                    <option value="withdraw">提现转出消费 (-)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1">发生日期</label>
+                  <input
+                    type="date"
+                    required
+                    value={cfForm.flow_date}
+                    onChange={(e) => setCfForm({ ...cfForm, flow_date: e.target.value })}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 mb-1">归属人</label>
+                  <select
+                    value={cfForm.owner}
+                    onChange={(e) => setCfForm({ ...cfForm, owner: e.target.value as OwnerKey })}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
+                  >
+                    <option value="me">{settings.me_label}</option>
+                    <option value="partner">{settings.partner_label}</option>
+                    <option value="joint">{settings.joint_label}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1">对应平台</label>
+                  <select
+                    value={cfForm.platform}
+                    onChange={(e) => {
+                      const p = e.target.value as PlatformKey;
+                      setCfForm({ ...cfForm, platform: p, currency: PLATFORM_META[p].defaultCurrency });
+                    }}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
+                  >
+                    {PLATFORM_ORDER.map((k) => (
+                      <option key={k} value={k}>
+                        {PLATFORM_META[k].label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 mb-1">金额</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0.01"
+                    required
+                    placeholder="如 10000"
+                    value={cfForm.amount}
+                    onChange={(e) => setCfForm({ ...cfForm, amount: e.target.value })}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1">币种</label>
+                  <select
+                    value={cfForm.currency}
+                    onChange={(e) => setCfForm({ ...cfForm, currency: e.target.value as CurrencyCode })}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
+                  >
+                    <option value="CNY">CNY (人民币)</option>
+                    <option value="USD">USD (美元)</option>
+                    <option value="HKD">HKD (港币)</option>
+                  </select>
+                </div>
+              </div>
+              {Number(cfForm.amount) > 0 && cfForm.currency !== 'CNY' && (
+                <div className="text-[11px] text-slate-500">
+                  按当前汇率折算约：
+                  <span className="font-semibold text-slate-800 ml-1">
+                    {formatMoney(
+                      Number(cfForm.amount) * (fxMap[`${cfForm.currency}_CNY`] || 1),
+                      'CNY'
+                    )}
+                  </span>
+                </div>
+              )}
+              <div>
+                <label className="block text-slate-600 mb-1">备注</label>
+                <input
+                  value={cfForm.note}
+                  onChange={(e) => setCfForm({ ...cfForm, note: e.target.value })}
+                  placeholder="例如：本月工资定投转入 / 提现旅行"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+              </div>
+            </div>
+            <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50 flex justify-end gap-2">
+              <button type="button" onClick={() => setCfOpen(false)} className="px-3.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs cursor-pointer">
+                取消
+              </button>
+              <button type="submit" disabled={saving} className="px-4 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-medium cursor-pointer">
+                {saving ? '保存中...' : '确认登记'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {cashModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+          <form onSubmit={handleSaveCash} className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  设置现金余额 · {ownerLabel(cashForm.owner)}
+                </h3>
+                <p className="text-[11px] text-slate-500">支持人民币 / 美元 / 港币现金与券商可用资金，自动折算人民币计入总资产</p>
+              </div>
+              <button type="button" onClick={() => setCashModalOpen(false)} className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer">
+                <X className="w-4 h-4 text-slate-500" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 mb-1 font-medium">归属人</label>
+                  <select
+                    value={cashForm.owner}
+                    onChange={(e) => setCashForm({ ...cashForm, owner: e.target.value as OwnerKey, id: '' })}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
+                  >
+                    <option value="me">{settings.me_label}</option>
+                    <option value="partner">{settings.partner_label}</option>
+                    <option value="joint">{settings.joint_label}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1 font-medium">存放位置 / 平台</label>
+                  <select
+                    value={cashForm.platform}
+                    onChange={(e) => {
+                      const p = e.target.value as PlatformKey;
+                      const nextCur = p === 'schwab' ? 'USD' : p === 'hsbc_hk' ? 'HKD' : cashForm.currency;
+                      setCashForm({
+                        ...cashForm,
+                        id: '',
+                        platform: p,
+                        currency: nextCur,
+                        name: p === 'other' ? `现金 (${nextCur})` : `${PLATFORM_META[p].short}现金 (${nextCur})`,
+                      });
+                    }}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
+                  >
+                    <option value="other">银行卡活期 / 现金</option>
+                    <option value="alipay">支付宝 / 余额宝</option>
+                    <option value="chuancai">川财证券可用资金</option>
+                    <option value="gtht">国泰海通可用资金</option>
+                    <option value="schwab">Schwab 美元现金</option>
+                    <option value="hsbc_hk">汇丰香港现金</option>
+                    <option value="invesco">景顺货币基金</option>
+                    <option value="jd_gold">京东小金库</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 mb-1 font-medium">币种</label>
+                  <select
+                    value={cashForm.currency}
+                    onChange={(e) => {
+                      const c = e.target.value as CurrencyCode;
+                      setCashForm({
+                        ...cashForm,
+                        id: '',
+                        currency: c,
+                        name: cashForm.platform === 'other' ? `现金 (${c})` : `${PLATFORM_META[cashForm.platform].short}现金 (${c})`,
+                      });
+                    }}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
+                  >
+                    <option value="CNY">CNY (人民币)</option>
+                    <option value="USD">USD (美元)</option>
+                    <option value="HKD">HKD (港币)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1 font-medium">当前现金余额</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    required
+                    placeholder="如 20000（填 0 则清空）"
+                    value={cashForm.amount}
+                    onChange={(e) => setCashForm({ ...cashForm, amount: e.target.value })}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                  />
+                </div>
+              </div>
+
+              {Number(cashForm.amount) > 0 && cashForm.currency !== 'CNY' && (
+                <div className="text-[11px] text-slate-500">
+                  按当前汇率折算约：
+                  <span className="font-semibold text-slate-800 ml-1">
+                    {formatMoney(Number(cashForm.amount) * (fxMap[`${cashForm.currency}_CNY`] || 1), 'CNY')}
+                  </span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-slate-600 mb-1 font-medium">账户显示名称</label>
+                <input
+                  value={cashForm.name}
+                  onChange={(e) => setCashForm({ ...cashForm, name: e.target.value })}
+                  placeholder="例如：招商活期现金 / 余额宝"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+              </div>
+
+              <div>
+                <label className="block text-slate-600 mb-1 font-medium">备注（选填）</label>
+                <input
+                  value={cashForm.note}
+                  onChange={(e) => setCashForm({ ...cashForm, note: e.target.value })}
+                  placeholder="例如：备用金 / 待加仓弹药"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+              </div>
+            </div>
+            <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50 flex justify-end gap-2">
+              <button type="button" onClick={() => setCashModalOpen(false)} className="px-3.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs cursor-pointer">
+                取消
+              </button>
+              <button type="submit" disabled={saving} className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium cursor-pointer">
+                {saving ? '保存中...' : '保存现金余额'}
               </button>
             </div>
           </form>

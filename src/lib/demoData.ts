@@ -1,6 +1,7 @@
 import type {
   AppSettings,
   BenchmarkPoint,
+  CashFlow,
   FxRate,
   Holding,
   JournalNote,
@@ -153,6 +154,40 @@ export const DEMO_HOLDINGS: Holding[] = [
     notes: '汇丰香港账户持有',
     is_active: true,
   },
+  {
+    id: 'demo-9',
+    owner: 'me',
+    platform: 'other',
+    symbol: 'CASH_CNY',
+    name: '现金 (CNY)',
+    market: 'CASH',
+    underlying_class: 'CASH',
+    currency: 'CNY',
+    shares: 25000,
+    avg_cost: 1,
+    manual_price: 1,
+    quote_symbol: 'CASH_CNY',
+    tags: ['现金储备'],
+    notes: '银行卡活期 / 货币基金可用现金',
+    is_active: true,
+  },
+  {
+    id: 'demo-10',
+    owner: 'partner',
+    platform: 'other',
+    symbol: 'CASH_CNY',
+    name: '现金 (CNY)',
+    market: 'CASH',
+    underlying_class: 'CASH',
+    currency: 'CNY',
+    shares: 18000,
+    avg_cost: 1,
+    manual_price: 1,
+    quote_symbol: 'CASH_CNY',
+    tags: ['现金储备'],
+    notes: '活期存款 / 余额宝可用现金',
+    is_active: true,
+  },
 ];
 
 export const DEMO_QUOTES: MarketQuote[] = [
@@ -181,6 +216,10 @@ export function buildDemoSnapshots(): PortfolioSnapshot[] {
     const total = Math.round((baseAll + wave) * 100) / 100;
     const pnl = Math.round((total - costAll) * 100) / 100;
     const ret = Number(((pnl / costAll) * 100).toFixed(2));
+    const navAll = Number((1 + ret / 100).toFixed(6));
+    const navMe = Number((1 + (ret * 1.08) / 100).toFixed(6));
+    const navPartner = Number((1 + (ret * 0.96) / 100).toFixed(6));
+    const navJoint = Number((1 + (ret * 0.92) / 100).toFixed(6));
     rows.push({
       snapshot_date: dateStr,
       scope: 'all',
@@ -189,34 +228,53 @@ export function buildDemoSnapshots(): PortfolioSnapshot[] {
       total_pnl_cny: pnl,
       daily_pnl_cny: Math.round(Math.cos(t * 0.3) * 2600 * 100) / 100,
       return_pct: ret,
+      unit_nav: navAll,
+      net_shares: Number((total / navAll).toFixed(6)),
+      net_cashflow_cny: 0,
+      realized_pnl_cny: 6850,
       usd_cny_rate: 7.24,
     });
+    const meVal = Math.round(total * 0.48 * 100) / 100;
     rows.push({
       snapshot_date: dateStr,
       scope: 'me',
-      total_value_cny: Math.round(total * 0.48 * 100) / 100,
+      total_value_cny: meVal,
       total_cost_cny: Math.round(costAll * 0.48 * 100) / 100,
       total_pnl_cny: Math.round(pnl * 0.52 * 100) / 100,
       daily_pnl_cny: Math.round(Math.cos(t * 0.3) * 1300 * 100) / 100,
       return_pct: Number((ret * 1.08).toFixed(2)),
+      unit_nav: navMe,
+      net_shares: Number((meVal / navMe).toFixed(6)),
+      net_cashflow_cny: 0,
+      realized_pnl_cny: 6850,
     });
+    const partnerVal = Math.round(total * 0.24 * 100) / 100;
     rows.push({
       snapshot_date: dateStr,
       scope: 'partner',
-      total_value_cny: Math.round(total * 0.24 * 100) / 100,
+      total_value_cny: partnerVal,
       total_cost_cny: Math.round(costAll * 0.24 * 100) / 100,
       total_pnl_cny: Math.round(pnl * 0.24 * 100) / 100,
       daily_pnl_cny: Math.round(Math.cos(t * 0.3) * 650 * 100) / 100,
       return_pct: Number((ret * 0.96).toFixed(2)),
+      unit_nav: navPartner,
+      net_shares: Number((partnerVal / navPartner).toFixed(6)),
+      net_cashflow_cny: 0,
+      realized_pnl_cny: 0,
     });
+    const jointVal = Math.round(total * 0.28 * 100) / 100;
     rows.push({
       snapshot_date: dateStr,
       scope: 'joint',
-      total_value_cny: Math.round(total * 0.28 * 100) / 100,
+      total_value_cny: jointVal,
       total_cost_cny: Math.round(costAll * 0.28 * 100) / 100,
       total_pnl_cny: Math.round(pnl * 0.24 * 100) / 100,
       daily_pnl_cny: Math.round(Math.cos(t * 0.3) * 650 * 100) / 100,
       return_pct: Number((ret * 0.92).toFixed(2)),
+      unit_nav: navJoint,
+      net_shares: Number((jointVal / navJoint).toFixed(6)),
+      net_cashflow_cny: 0,
+      realized_pnl_cny: 0,
     });
   }
   return rows;
@@ -273,4 +331,22 @@ export const DEMO_NOTES: JournalNote[] = [
 ];
 
 export const DEMO_COMMENTS: NoteComment[] = [];
-export const DEMO_TRANSACTIONS: Transaction[] = [];
+export const DEMO_TRANSACTIONS: Transaction[] = [
+  {
+    id: 'demo-tx-1',
+    owner: 'me',
+    platform: 'chuancai',
+    symbol: '510500',
+    name: '中证500ETF',
+    tx_type: 'sell',
+    tx_date: new Date(Date.now() - 86400000 * 18).toISOString().slice(0, 10),
+    shares: 10000,
+    price: 6.15,
+    fee: 15,
+    currency: 'CNY',
+    realized_pnl_cny: 6850,
+    thesis: '阶段性止盈，换仓至长期核心底仓',
+    created_at: new Date(Date.now() - 86400000 * 18).toISOString(),
+  },
+];
+export const DEMO_CASH_FLOWS: CashFlow[] = [];

@@ -1,5 +1,6 @@
 import { supabase } from './supabase';
 import {
+  DEMO_CASH_FLOWS,
   DEMO_COMMENTS,
   DEMO_FX_RATES,
   DEMO_HOLDINGS,
@@ -13,6 +14,7 @@ import {
 import type {
   AppSettings,
   BenchmarkPoint,
+  CashFlow,
   FxRate,
   Holding,
   JournalNote,
@@ -36,6 +38,7 @@ export interface WorkspaceData {
   notes: JournalNote[];
   comments: NoteComment[];
   transactions: Transaction[];
+  cashFlows: CashFlow[];
 }
 
 export const DEFAULT_LOCAL_PREFS: LocalPreferences = {
@@ -67,7 +70,19 @@ function loadDemoState(): WorkspaceData {
   try {
     const raw = localStorage.getItem(DEMO_STORAGE_KEY);
     if (raw) {
-      return JSON.parse(raw) as WorkspaceData;
+      const parsed = JSON.parse(raw) as Partial<WorkspaceData>;
+      return {
+        settings: parsed.settings || { ...DEMO_SETTINGS },
+        holdings: parsed.holdings || [...DEMO_HOLDINGS],
+        quotes: parsed.quotes || [...DEMO_QUOTES],
+        fxRates: parsed.fxRates || [...DEMO_FX_RATES],
+        snapshots: parsed.snapshots || buildDemoSnapshots(),
+        benchmarks: parsed.benchmarks || buildDemoBenchmarks(),
+        notes: parsed.notes || [...DEMO_NOTES],
+        comments: parsed.comments || [...DEMO_COMMENTS],
+        transactions: parsed.transactions || [...DEMO_TRANSACTIONS],
+        cashFlows: parsed.cashFlows || [...DEMO_CASH_FLOWS],
+      };
     }
   } catch {
     // ignore storage errors
@@ -82,6 +97,7 @@ function loadDemoState(): WorkspaceData {
     notes: [...DEMO_NOTES],
     comments: [...DEMO_COMMENTS],
     transactions: [...DEMO_TRANSACTIONS],
+    cashFlows: [...DEMO_CASH_FLOWS],
   };
   saveDemoState(initial);
   return initial;
@@ -115,6 +131,7 @@ export async function fetchWorkspaceData(demoMode: boolean): Promise<WorkspaceDa
     notesRes,
     commentsRes,
     txRes,
+    cashFlowsRes,
   ] = await Promise.all([
     supabase.from('app_settings').select('*').eq('id', 1).maybeSingle(),
     supabase.from('holdings').select('*').order('updated_at', { ascending: false }),
@@ -124,10 +141,11 @@ export async function fetchWorkspaceData(demoMode: boolean): Promise<WorkspaceDa
     supabase.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: true }).limit(3000),
     supabase.from('journal_notes').select('*').order('is_pinned', { ascending: false }).order('updated_at', { ascending: false }),
     supabase.from('note_comments').select('*').order('created_at', { ascending: true }),
-    supabase.from('transactions').select('*').order('tx_date', { ascending: false }).limit(200),
+    supabase.from('transactions').select('*').order('tx_date', { ascending: false }).limit(500),
+    supabase.from('cash_flows').select('*').order('flow_date', { ascending: false }).limit(200),
   ]);
 
-  // Note: benchmarksRes may fail gracefully if user hasn't run updated schema yet
+  // Note: benchmarksRes & cashFlowsRes may fail gracefully if user hasn't run migration_002 yet
   const firstError =
     settingsRes.error ||
     holdingsRes.error ||
@@ -151,6 +169,7 @@ export async function fetchWorkspaceData(demoMode: boolean): Promise<WorkspaceDa
     notes: (notesRes.data as JournalNote[]) || [],
     comments: (commentsRes.data as NoteComment[]) || [],
     transactions: (txRes.data as Transaction[]) || [],
+    cashFlows: cashFlowsRes.error ? [] : ((cashFlowsRes.data as CashFlow[]) || []),
   };
 }
 
@@ -193,19 +212,25 @@ export async function deleteHolding(demoMode: boolean, id: string): Promise<void
 export async function recordTransactionAndAdjustHolding(
   demoMode: boolean,
   holding: Holding,
-  tx: Omit<Transaction, 'id' | 'holding_id' | 'owner' | 'platform' | 'symbol' | 'name' | 'currency'>
+  tx: Omit<Transaction, 'id' | 'holding_id' | 'owner' | 'platform' | 'symbol' | 'name' | 'currency' | 'realized_pnl_cny'>,
+  fxRateToCny = 1
 ): Promise<void> {
   const curShares = Number(holding.shares) || 0;
   const curCost = Number(holding.avg_cost) || 0;
   let newShares = curShares;
   let newAvgCost = curCost;
+  let realizedPnlCny = 0;
 
   if (tx.tx_type === 'buy') {
     const totalCost = curShares * curCost + tx.shares * tx.price + (tx.fee || 0);
     newShares = curShares + tx.shares;
     newAvgCost = newShares > 0 ? totalCost / newShares : curCost;
   } else if (tx.tx_type === 'sell') {
+    const soldShares = Math.min(curShares, Math.max(0, tx.shares));
+    realizedPnlCny = ((tx.price - curCost) * soldShares - (tx.fee || 0)) * fxRateToCny;
     newShares = Math.max(0, curShares - tx.shares);
+  } else if (tx.tx_type === 'dividend') {
+    realizedPnlCny = (tx.shares * tx.price - (tx.fee || 0)) * fxRateToCny;
   } else if (tx.tx_type === 'adjust') {
     newShares = tx.shares;
     if (tx.price > 0) newAvgCost = tx.price;
@@ -218,6 +243,7 @@ export async function recordTransactionAndAdjustHolding(
     symbol: holding.symbol,
     name: holding.name,
     currency: holding.currency,
+    realized_pnl_cny: Number(realizedPnlCny.toFixed(2)),
     ...tx,
   };
 
@@ -237,7 +263,12 @@ export async function recordTransactionAndAdjustHolding(
     return;
   }
 
-  const { error: txErr } = await supabase.from('transactions').insert(txPayload);
+  let { error: txErr } = await supabase.from('transactions').insert(txPayload);
+  if (txErr && txErr.message.includes('realized_pnl_cny')) {
+    const { realized_pnl_cny: _omit, ...legacyPayload } = txPayload;
+    const retry = await supabase.from('transactions').insert(legacyPayload);
+    txErr = retry.error;
+  }
   if (txErr) throw new Error(txErr.message);
 
   if (tx.tx_type !== 'dividend') {
@@ -251,6 +282,42 @@ export async function recordTransactionAndAdjustHolding(
       .eq('id', holding.id);
     if (hErr) throw new Error(hErr.message);
   }
+}
+
+export async function addCashFlow(
+  demoMode: boolean,
+  payload: Omit<CashFlow, 'id' | 'created_at'>
+): Promise<CashFlow> {
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    const saved: CashFlow = {
+      ...payload,
+      id: `cf-${Date.now()}`,
+      created_at: new Date().toISOString(),
+    };
+    state.cashFlows.unshift(saved);
+    saveDemoState(state);
+    return saved;
+  }
+  const { data, error } = await supabase.from('cash_flows').insert(payload).select().single();
+  if (error) {
+    if (error.message.includes('cash_flows')) {
+      throw new Error('请先在 Supabase SQL Editor 中运行 migration_002_continuous_nav.sql 以启用出入金表。');
+    }
+    throw new Error(error.message);
+  }
+  return data as CashFlow;
+}
+
+export async function deleteCashFlow(demoMode: boolean, id: string): Promise<void> {
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    state.cashFlows = state.cashFlows.filter((cf) => cf.id !== id);
+    saveDemoState(state);
+    return;
+  }
+  const { error } = await supabase.from('cash_flows').delete().eq('id', id);
+  if (error) throw new Error(error.message);
 }
 
 export async function upsertNote(

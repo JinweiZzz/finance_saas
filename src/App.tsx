@@ -13,7 +13,9 @@ import {
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import { buildFxMap, enrichHoldings, summarizePortfolio } from './lib/calculations';
 import {
+  addCashFlow,
   addNoteComment,
+  deleteCashFlow,
   deleteHolding,
   deleteNote,
   fetchWorkspaceData,
@@ -122,6 +124,11 @@ export default function App() {
     if (!data) return [];
     return enrichHoldings(data.holdings, data.quotes, data.fxRates, scope);
   }, [data, scope]);
+
+  const allEnrichedHoldings = useMemo(() => {
+    if (!data) return [];
+    return enrichHoldings(data.holdings, data.quotes, data.fxRates, 'all');
+  }, [data]);
 
   const summary = useMemo(() => summarizePortfolio(enrichedHoldings), [enrichedHoldings]);
 
@@ -298,6 +305,8 @@ export default function App() {
             holdings={enrichedHoldings}
             snapshots={data.snapshots}
             benchmarks={data.benchmarks}
+            transactions={data.transactions}
+            cashFlows={data.cashFlows}
             scope={scope}
             settings={data.settings}
             prefs={prefs}
@@ -314,8 +323,12 @@ export default function App() {
 
         {tab === 'holdings' && (
           <HoldingsTab
+            scope={scope}
             holdings={enrichedHoldings}
+            allEnrichedHoldings={allEnrichedHoldings}
             allRawHoldings={data.holdings}
+            cashFlows={data.cashFlows}
+            fxMap={fxMap}
             settings={data.settings}
             prefs={prefs}
             onSaveHolding={async (h) => {
@@ -329,9 +342,19 @@ export default function App() {
               showToast('持仓已删除');
             }}
             onRecordTx={async (h, tx) => {
-              await recordTransactionAndAdjustHolding(demoMode, h, tx);
+              await recordTransactionAndAdjustHolding(demoMode, h, tx, h.fxRateToCny);
               await reload();
-              showToast('交易已入账并重算成本');
+              showToast('交易已入账，已实现盈亏与成本已同步更新');
+            }}
+            onAddCashFlow={async (cf) => {
+              await addCashFlow(demoMode, cf);
+              await reload();
+              showToast('外部出入金已登记，净值曲线已自动平滑');
+            }}
+            onDeleteCashFlow={async (id) => {
+              await deleteCashFlow(demoMode, id);
+              await reload();
+              showToast('出入金记录已删除');
             }}
             onOpenSymbolNotes={(sym) => {
               setSymbolNoteFilter(sym);

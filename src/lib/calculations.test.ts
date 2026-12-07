@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildComparisonSeries,
+  computeLiveUnitNav,
+  computeRealizedPnlCny,
   enrichHoldings,
   resolvePresetStartDate,
   summarizePortfolio,
 } from './calculations';
 import { parseHoldingsCsv } from './parsers';
-import type { BenchmarkPoint, FxRate, Holding, MarketQuote, PortfolioSnapshot } from '../types';
+import type { BenchmarkPoint, CashFlow, FxRate, Holding, MarketQuote, PortfolioSnapshot, Transaction } from '../types';
 
 describe('portfolio calculations', () => {
   const holdings: Holding[] = [
@@ -105,6 +107,111 @@ describe('portfolio calculations', () => {
     expect(stats.benchmarkReturns.CSI500.periodReturnPct).toBeCloseTo(10, 2);
     expect(stats.benchmarkReturns.CSI500.alphaPct).toBeCloseTo(5, 2);
     expect(stats.maxDrawdownPct).toBeCloseTo(-5, 2);
+  });
+
+  it('keeps live unit NAV continuous across rebalancing and external cash flows', () => {
+    const snapshots: PortfolioSnapshot[] = [
+      {
+        snapshot_date: '2026-12-01',
+        scope: 'all',
+        total_value_cny: 100000,
+        total_cost_cny: 100000,
+        total_pnl_cny: 0,
+        daily_pnl_cny: 0,
+        return_pct: 0,
+        unit_nav: 1.0,
+        net_shares: 100000,
+      },
+      {
+        snapshot_date: '2026-12-05',
+        scope: 'all',
+        total_value_cny: 120000,
+        total_cost_cny: 100000,
+        total_pnl_cny: 20000,
+        daily_pnl_cny: 1000,
+        return_pct: 20,
+        unit_nav: 1.2,
+        net_shares: 100000,
+      },
+    ];
+    // Rebalance on 2026-12-06 + deposit 60,000 external cash (60000 / 1.2 = +50,000 shares -> 150,000 shares)
+    // New holdings rise 5% -> total value = 180,000 * 1.05 = 189,000 -> unit_nav = 1.26 (+26%)
+    const cashFlows: CashFlow[] = [
+      {
+        id: 'cf-1',
+        owner: 'me',
+        platform: 'chuancai',
+        flow_type: 'deposit',
+        flow_date: '2026-12-06',
+        amount: 60000,
+        currency: 'CNY',
+        amount_cny: 60000,
+      },
+    ];
+
+    const liveNav = computeLiveUnitNav({
+      snapshots,
+      cashFlows,
+      scope: 'all',
+      todayDate: '2026-12-06',
+      totalValueCny: 189000,
+      totalCostCny: 180000,
+      realizedPnlCny: 20000,
+    });
+    expect(liveNav).toBeCloseTo(1.26, 6);
+
+    const stats = buildComparisonSeries({
+      snapshots,
+      benchmarks: [],
+      cashFlows,
+      scope: 'all',
+      selectedBenchmarks: [],
+      startDate: '2026-12-01',
+      endDate: '2026-12-06',
+      liveToday: {
+        date: '2026-12-06',
+        totalValueCny: 189000,
+        returnPct: 5,
+        totalCostCny: 180000,
+        realizedPnlCny: 20000,
+      },
+    });
+    expect(stats.portfolioPeriodReturnPct).toBeCloseTo(26, 2);
+    expect(stats.latestUnitNav).toBeCloseTo(1.26, 4);
+
+    const txs: Transaction[] = [
+      {
+        id: 't1',
+        owner: 'me',
+        platform: 'chuancai',
+        symbol: '600519',
+        name: '贵州茅台',
+        tx_type: 'sell',
+        tx_date: '2026-12-06',
+        shares: 100,
+        price: 1200,
+        fee: 0,
+        currency: 'CNY',
+        realized_pnl_cny: 20000,
+      },
+      {
+        id: 't2',
+        owner: 'partner',
+        platform: 'alipay',
+        symbol: '006479',
+        name: '纳指100',
+        tx_type: 'dividend',
+        tx_date: '2026-12-06',
+        shares: 1,
+        price: 500,
+        fee: 0,
+        currency: 'CNY',
+        realized_pnl_cny: 500,
+      },
+    ];
+    expect(computeRealizedPnlCny(txs, 'all')).toBe(20500);
+    expect(computeRealizedPnlCny(txs, 'me')).toBe(20000);
+    expect(computeRealizedPnlCny(txs, 'partner')).toBe(500);
   });
 
   it('resolves flexible preset start dates', () => {

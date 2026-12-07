@@ -20,6 +20,8 @@ import {
 import { ArrowDownRight, ArrowUpRight, Calendar, Layers, RefreshCw, TrendingUp, Wallet } from 'lucide-react';
 import {
   buildComparisonSeries,
+  computeLiveUnitNav,
+  computeRealizedPnlCny,
   formatMoney,
   formatPct,
   pnlBadgeClass,
@@ -32,10 +34,12 @@ import type {
   AppSettings,
   BenchmarkCode,
   BenchmarkPoint,
+  CashFlow,
   EnrichedHolding,
   LocalPreferences,
   PortfolioSnapshot,
   ScopeKey,
+  Transaction,
 } from '../types';
 import { BENCHMARK_META, BENCHMARK_ORDER, PLATFORM_META } from '../types';
 
@@ -44,6 +48,8 @@ interface OverviewTabProps {
   holdings: EnrichedHolding[];
   snapshots: PortfolioSnapshot[];
   benchmarks: BenchmarkPoint[];
+  transactions: Transaction[];
+  cashFlows: CashFlow[];
   scope: ScopeKey;
   settings: AppSettings;
   prefs: LocalPreferences;
@@ -70,6 +76,8 @@ export function OverviewTab({
   holdings,
   snapshots,
   benchmarks,
+  transactions,
+  cashFlows,
   scope,
   settings,
   prefs,
@@ -115,11 +123,35 @@ export function OverviewTab({
     };
   }, [preset, customStart, customEnd, todayStr]);
 
+  const realizedPnlCny = useMemo(
+    () => computeRealizedPnlCny(transactions, scope),
+    [transactions, scope]
+  );
+
+  const cumulativeTotalPnlCny = summary.totalPnlCny + realizedPnlCny;
+
+  const liveUnitNav = useMemo(
+    () =>
+      computeLiveUnitNav({
+        snapshots,
+        cashFlows,
+        scope,
+        todayDate: todayStr,
+        totalValueCny: summary.totalValueCny,
+        totalCostCny: summary.totalCostCny,
+        realizedPnlCny,
+      }),
+    [snapshots, cashFlows, scope, todayStr, summary.totalValueCny, summary.totalCostCny, realizedPnlCny]
+  );
+
+  const continuousReturnPct = (liveUnitNav - 1) * 100;
+
   const comparison = useMemo(
     () =>
       buildComparisonSeries({
         snapshots,
         benchmarks,
+        cashFlows,
         scope,
         selectedBenchmarks,
         startDate: effectiveRange.startDate,
@@ -127,10 +159,26 @@ export function OverviewTab({
         liveToday: {
           date: todayStr,
           totalValueCny: summary.totalValueCny,
-          returnPct: summary.totalPnlPct,
+          returnPct: continuousReturnPct,
+          unitNav: liveUnitNav,
+          totalCostCny: summary.totalCostCny,
+          realizedPnlCny,
         },
       }),
-    [snapshots, benchmarks, scope, selectedBenchmarks, effectiveRange, todayStr, summary]
+    [
+      snapshots,
+      benchmarks,
+      cashFlows,
+      scope,
+      selectedBenchmarks,
+      effectiveRange,
+      todayStr,
+      summary.totalValueCny,
+      summary.totalCostCny,
+      continuousReturnPct,
+      liveUnitNav,
+      realizedPnlCny,
+    ]
   );
 
   const topMovers = useMemo(() => {
@@ -141,6 +189,13 @@ export function OverviewTab({
   }, [holdings]);
 
   const totalUsdApprox = usdCnyRate > 0 ? summary.totalValueCny / usdCnyRate : 0;
+  const totalCashCny = useMemo(
+    () =>
+      holdings
+        .filter((h) => h.market === 'CASH' || h.underlying_class === 'CASH')
+        .reduce((sum, h) => sum + h.marketValueCny, 0),
+    [holdings]
+  );
 
   return (
     <div className="space-y-5">
@@ -158,8 +213,8 @@ export function OverviewTab({
           <div className="mt-2.5 text-2xl sm:text-3xl font-bold tracking-tight">
             {formatMoney(summary.totalValueCny, 'CNY', { hide })}
           </div>
-          <div className="mt-2 text-xs text-slate-400 flex items-center justify-between">
-            <span>投入成本 {formatMoney(summary.totalCostCny, 'CNY', { hide })}</span>
+          <div className="mt-2 text-xs text-slate-400 flex items-center justify-between gap-2">
+            <span>含现金 {formatMoney(totalCashCny, 'CNY', { hide, compact: true })}</span>
             <span>USD/CNY {usdCnyRate.toFixed(4)}</span>
           </div>
         </div>
@@ -181,16 +236,20 @@ export function OverviewTab({
 
         <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-xs">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>累计持仓收益</span>
-            <span className={`px-2 py-0.5 rounded-full font-medium ${pnlBadgeClass(summary.totalPnlCny, scheme)}`}>
-              {formatPct(summary.totalPnlPct)}
+            <span>累计总收益 (含落袋)</span>
+            <span
+              title="按基金净值法连续复利计算，调仓/出入金不断层"
+              className={`px-2 py-0.5 rounded-full font-medium ${pnlBadgeClass(continuousReturnPct, scheme)}`}
+            >
+              {formatPct(continuousReturnPct)}
             </span>
           </div>
-          <div className={`mt-2.5 text-2xl font-bold tracking-tight ${pnlColorClass(summary.totalPnlCny, scheme)}`}>
-            {formatMoney(summary.totalPnlCny, 'CNY', { signed: true, hide })}
+          <div className={`mt-2.5 text-2xl font-bold tracking-tight ${pnlColorClass(cumulativeTotalPnlCny, scheme)}`}>
+            {formatMoney(cumulativeTotalPnlCny, 'CNY', { signed: true, hide })}
           </div>
-          <div className="mt-2 text-xs text-slate-400">
-            共 {holdings.length} 个活跃持仓标的
+          <div className="mt-2 text-xs text-slate-400 truncate">
+            持仓浮盈 {formatMoney(summary.totalPnlCny, 'CNY', { signed: true, hide, compact: true })} · 已落袋{' '}
+            {formatMoney(realizedPnlCny, 'CNY', { signed: true, hide, compact: true })}
           </div>
         </div>
 
@@ -238,6 +297,12 @@ export function OverviewTab({
             <div className="flex items-center gap-2">
               <TrendingUp className="w-4 h-4 text-slate-700" />
               <h2 className="text-sm font-semibold text-slate-900">收益曲线 &amp; 大盘对比</h2>
+              <span
+                title="基金净值法（TWR）：换股调仓与外部出入金均保持收益曲线连续不断层"
+                className="text-[11px] px-2 py-0.5 rounded-full bg-sky-50 text-sky-700 font-medium"
+              >
+                净值 {liveUnitNav.toFixed(4)}
+              </span>
               {comparison.startDate && (
                 <span className="text-[11px] text-slate-400 hidden sm:inline">
                   {comparison.startDate} ~ {comparison.endDate}

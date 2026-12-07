@@ -1,6 +1,7 @@
 import type {
   BenchmarkCode,
   BenchmarkPoint,
+  CashFlow,
   CurrencyCode,
   EnrichedHolding,
   FxRate,
@@ -9,6 +10,7 @@ import type {
   PlatformKey,
   PortfolioSnapshot,
   ScopeKey,
+  Transaction,
   UnderlyingClass,
 } from '../types';
 import { PLATFORM_META, UNDERLYING_META } from '../types';
@@ -252,11 +254,82 @@ export function resolvePresetStartDate(preset: TimeframePreset, referenceDateIso
   }
 }
 
+export function computeRealizedPnlCny(
+  transactions: Transaction[],
+  scope: ScopeKey = 'all'
+): number {
+  return transactions.reduce((sum, tx) => {
+    if (scope !== 'all' && tx.owner !== scope) return sum;
+    return sum + (Number(tx.realized_pnl_cny) || 0);
+  }, 0);
+}
+
+export function resolveSnapshotUnitNav(snapshot: Pick<PortfolioSnapshot, 'unit_nav' | 'return_pct'>): number {
+  if (snapshot.unit_nav != null && Number.isFinite(Number(snapshot.unit_nav)) && Number(snapshot.unit_nav) > 0) {
+    return Number(snapshot.unit_nav);
+  }
+  return Math.max(0.01, 1 + (Number(snapshot.return_pct) || 0) / 100);
+}
+
+export function computeLiveUnitNav(params: {
+  snapshots: PortfolioSnapshot[];
+  cashFlows?: CashFlow[];
+  scope: ScopeKey;
+  todayDate: string;
+  totalValueCny: number;
+  totalCostCny: number;
+  realizedPnlCny?: number;
+}): number {
+  const earlier = params.snapshots
+    .filter(
+      (s) =>
+        s.scope === params.scope &&
+        s.snapshot_date < params.todayDate &&
+        (Number(s.total_value_cny) || 0) > 0
+    )
+    .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date));
+
+  const prev = earlier.length > 0 ? earlier[earlier.length - 1] : null;
+  if (prev) {
+    const prevDate = prev.snapshot_date;
+    const prevVal = Number(prev.total_value_cny) || 0;
+    const prevNav = resolveSnapshotUnitNav(prev);
+    const prevShares =
+      prev.net_shares != null && Number(prev.net_shares) > 0
+        ? Number(prev.net_shares)
+        : prevNav > 0
+          ? prevVal / prevNav
+          : 0;
+
+    let netCfCny = 0;
+    for (const cf of params.cashFlows || []) {
+      if (!(prevDate < cf.flow_date && cf.flow_date <= params.todayDate)) continue;
+      if (params.scope !== 'all' && cf.owner !== params.scope) continue;
+      const amt = Math.abs(Number(cf.amount_cny) || 0);
+      netCfCny += cf.flow_type === 'withdraw' ? -amt : amt;
+    }
+
+    const deltaShares = prevNav > 0 ? netCfCny / prevNav : 0;
+    const netShares = prevShares + deltaShares;
+    if (netShares > 1e-6 && params.totalValueCny > 0) {
+      return params.totalValueCny / netShares;
+    }
+    return prevNav;
+  }
+
+  const realized = Number(params.realizedPnlCny) || 0;
+  if (params.totalCostCny > 0) {
+    return Math.max(0.01, (params.totalValueCny + realized) / params.totalCostCny);
+  }
+  return 1;
+}
+
 export interface ComparisonChartPoint {
   date: string;
   fullDate: string;
   portfolioValue: number;
   portfolioReturnPct: number;
+  unitNav: number;
   [benchmarkKey: string]: string | number | undefined;
 }
 
@@ -265,38 +338,60 @@ export interface ComparisonStats {
   startDate: string;
   endDate: string;
   portfolioPeriodReturnPct: number;
+  latestUnitNav: number;
   maxDrawdownPct: number;
   benchmarkReturns: Record<string, { periodReturnPct: number; alphaPct: number }>;
 }
 
 /**
  * Builds an aligned comparison series between Portfolio snapshots and selected Benchmarks,
- * re-basing BOTH portfolio return and each benchmark to 0.00% at the chosen start date.
+ * using continuous Fund Unit NAV (基金净值法) and re-basing BOTH portfolio and benchmarks
+ * to 0.00% at the chosen start date.
  */
 export function buildComparisonSeries(params: {
   snapshots: PortfolioSnapshot[];
   benchmarks: BenchmarkPoint[];
+  cashFlows?: CashFlow[];
   scope: ScopeKey;
   selectedBenchmarks: BenchmarkCode[];
   startDate?: string | null;
   endDate?: string | null;
-  liveToday?: { date: string; totalValueCny: number; returnPct: number };
+  liveToday?: {
+    date: string;
+    totalValueCny: number;
+    returnPct: number;
+    unitNav?: number;
+    totalCostCny?: number;
+    realizedPnlCny?: number;
+  };
 }): ComparisonStats {
   const scoped = params.snapshots
     .filter((s) => s.scope === params.scope)
     .map((s) => ({
       date: s.snapshot_date,
       value: Number(s.total_value_cny) || 0,
-      returnPct: Number(s.return_pct) || 0,
+      unitNav: resolveSnapshotUnitNav(s),
     }))
     .sort((a, b) => a.date.localeCompare(b.date));
 
   if (params.liveToday && params.liveToday.totalValueCny > 0) {
+    const liveUnitNav =
+      params.liveToday.unitNav != null && params.liveToday.unitNav > 0
+        ? params.liveToday.unitNav
+        : computeLiveUnitNav({
+            snapshots: params.snapshots,
+            cashFlows: params.cashFlows,
+            scope: params.scope,
+            todayDate: params.liveToday.date,
+            totalValueCny: params.liveToday.totalValueCny,
+            totalCostCny: params.liveToday.totalCostCny ?? 0,
+            realizedPnlCny: params.liveToday.realizedPnlCny ?? 0,
+          });
     const idx = scoped.findIndex((p) => p.date === params.liveToday!.date);
     const liveEntry = {
       date: params.liveToday.date,
       value: Math.round(params.liveToday.totalValueCny * 100) / 100,
-      returnPct: Number(params.liveToday.returnPct.toFixed(4)),
+      unitNav: Number(liveUnitNav.toFixed(6)),
     };
     if (idx >= 0) scoped[idx] = liveEntry;
     else scoped.push(liveEntry);
@@ -315,6 +410,7 @@ export function buildComparisonSeries(params: {
       startDate: params.startDate || '',
       endDate: params.endDate || '',
       portfolioPeriodReturnPct: 0,
+      latestUnitNav: 1,
       maxDrawdownPct: 0,
       benchmarkReturns: {},
     };
@@ -322,7 +418,7 @@ export function buildComparisonSeries(params: {
 
   const startDate = filtered[0].date;
   const endDate = filtered[filtered.length - 1].date;
-  const baseNavFactor = 1 + filtered[0].returnPct / 100;
+  const baseNavFactor = filtered[0].unitNav;
 
   // Group benchmark prices by code and sort by date
   const benchSorted = new Map<string, { date: string; close: number }[]>();
@@ -361,7 +457,7 @@ export function buildComparisonSeries(params: {
   let maxDrawdown = 0;
 
   const series: ComparisonChartPoint[] = filtered.map((p) => {
-    const curFactor = 1 + p.returnPct / 100;
+    const curFactor = p.unitNav;
     const relFactor = baseNavFactor > 0 ? curFactor / baseNavFactor : 1;
     const relReturnPct = Number(((relFactor - 1) * 100).toFixed(2));
 
@@ -374,6 +470,7 @@ export function buildComparisonSeries(params: {
       fullDate: p.date,
       portfolioValue: Math.round(p.value),
       portfolioReturnPct: relReturnPct,
+      unitNav: Number(p.unitNav.toFixed(4)),
     };
 
     for (const code of params.selectedBenchmarks) {
@@ -405,6 +502,7 @@ export function buildComparisonSeries(params: {
     startDate,
     endDate,
     portfolioPeriodReturnPct,
+    latestUnitNav: filtered[filtered.length - 1].unitNav,
     maxDrawdownPct: Number(maxDrawdown.toFixed(2)),
     benchmarkReturns,
   };

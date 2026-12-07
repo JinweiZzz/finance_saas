@@ -173,7 +173,7 @@ export function SettingsTab({
           <div className="flex items-center justify-between">
             <span className="font-semibold text-slate-800 flex items-center gap-1.5">
               <Sparkles className="w-3.5 h-3.5 text-sky-600" />
-              持仓截图 AI 识别接口（OpenAI 兼容格式，选填）
+              截图识别 & 对话调仓 AI 接口（OpenAI 兼容格式，选填）
             </span>
             <div className="flex gap-1.5">
               <button
