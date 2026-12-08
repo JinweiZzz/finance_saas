@@ -348,7 +348,10 @@ export function HoldingsTab({
       shares: String(h.shares),
       avg_cost: String(h.avg_cost),
       manual_price: h.manual_price != null ? String(h.manual_price) : '',
-      quote_symbol: h.quote_symbol || '',
+      quote_symbol:
+        h.quote_symbol && h.quote_symbol.trim().toUpperCase() !== h.symbol.trim().toUpperCase()
+          ? h.quote_symbol.trim().toUpperCase()
+          : '',
       tags: (h.tags || []).join(', '),
       notes: h.notes || '',
     });
@@ -399,7 +402,7 @@ export function HoldingsTab({
         shares: Number(form.shares) || 0,
         avg_cost: Number(form.avg_cost) || 0,
         manual_price: form.manual_price.trim() ? Number(form.manual_price) : null,
-        quote_symbol: form.quote_symbol.trim() || form.symbol.trim().toUpperCase(),
+        quote_symbol: form.quote_symbol.trim().toUpperCase() || form.symbol.trim().toUpperCase(),
         tags: form.tags
           .split(/[,，\s]+/)
           .map((t) => t.trim())
@@ -1100,7 +1103,17 @@ export function HoldingsTab({
                 <input
                   required
                   value={form.symbol}
-                  onChange={(e) => setForm({ ...form, symbol: e.target.value })}
+                  onChange={(e) => {
+                    const nextSymbol = e.target.value;
+                    const prevSymUpper = form.symbol.trim().toUpperCase();
+                    const prevQsymUpper = form.quote_symbol.trim().toUpperCase();
+                    const shouldFollow = !prevQsymUpper || prevQsymUpper === prevSymUpper;
+                    setForm({
+                      ...form,
+                      symbol: nextSymbol,
+                      quote_symbol: shouldFollow ? '' : form.quote_symbol,
+                    });
+                  }}
                   placeholder="如 QQQ / 600519 / 260108 / AU9999 / 00700"
                   className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono"
                 />
@@ -1168,6 +1181,36 @@ export function HoldingsTab({
                   placeholder="公募/股票/黄金留空则自动拉行情"
                   className="w-full rounded-xl border border-slate-200 px-3 py-2"
                 />
+              </div>
+
+              <div className="sm:col-span-2">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-slate-600 font-medium">
+                    行情同步代码（选填，留空则跟随代码）
+                  </label>
+                  {form.quote_symbol.trim() &&
+                    form.quote_symbol.trim().toUpperCase() !== form.symbol.trim().toUpperCase() && (
+                      <button
+                        type="button"
+                        onClick={() => setForm({ ...form, quote_symbol: '' })}
+                        className="text-[11px] text-amber-700 hover:underline cursor-pointer"
+                      >
+                        清空并跟随代码 ({form.symbol.trim().toUpperCase() || '-'})
+                      </button>
+                    )}
+                </div>
+                <input
+                  value={form.quote_symbol}
+                  onChange={(e) => setForm({ ...form, quote_symbol: e.target.value })}
+                  placeholder={`留空则自动使用 ${form.symbol.trim().toUpperCase() || '上方代码'} 同步行情`}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono"
+                />
+                {form.quote_symbol.trim() &&
+                  form.quote_symbol.trim().toUpperCase() !== form.symbol.trim().toUpperCase() && (
+                    <div className="mt-1 text-[11px] text-amber-700">
+                      注意：当前行情同步代码（{form.quote_symbol.trim().toUpperCase()}）与持仓代码不同；如果刚改过代码，请点右上角「清空并跟随代码」，避免继续拉取旧代码净值。
+                    </div>
+                  )}
               </div>
 
               <div className="sm:col-span-2">
