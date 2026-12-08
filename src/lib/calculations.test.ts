@@ -215,10 +215,139 @@ describe('portfolio calculations', () => {
     expect(computeRealizedPnlCny(txs, 'partner')).toBe(500);
   });
 
-  it('resolves flexible preset start dates', () => {
-    expect(resolvePresetStartDate('ytd', '2026-12-06')).toBe('2026-01-01');
+  it('resolves flexible preset start dates including today, week, month, ytd', () => {
+    expect(resolvePresetStartDate('today', '2026-12-08')).toBe('2026-12-08');
+    // 2026-12-08 is Tuesday -> Monday is 2026-12-07; 2026-12-06 is Sunday -> Monday is 2026-11-30
+    expect(resolvePresetStartDate('week', '2026-12-08')).toBe('2026-12-07');
+    expect(resolvePresetStartDate('week', '2026-12-07')).toBe('2026-12-07');
+    expect(resolvePresetStartDate('week', '2026-12-06')).toBe('2026-11-30');
+    expect(resolvePresetStartDate('month', '2026-12-08')).toBe('2026-12-01');
+    expect(resolvePresetStartDate('ytd', '2026-12-08')).toBe('2026-01-01');
     expect(resolvePresetStartDate('7d', '2026-12-06')).toBe('2026-11-29');
     expect(resolvePresetStartDate('all', '2026-12-06')).toBeNull();
+  });
+
+  it('prevents fake return spikes when adding cash/receivables without cash_flows and heals stale unit_nav', () => {
+    // Day 1: 500k value, 480k cost (+20k pnl)
+    // Day 2: user added 100k Cash + 50k Receivable (no cash_flows) & stocks gained +5k;
+    // even if DB stored a corrupted unit_nav=1.3645, reconstructed NAV stays accurate!
+    const snapshots: PortfolioSnapshot[] = [
+      {
+        snapshot_date: '2026-12-07',
+        scope: 'all',
+        total_value_cny: 500000,
+        total_cost_cny: 480000,
+        total_pnl_cny: 20000,
+        daily_pnl_cny: 0,
+        return_pct: 4.17,
+        unit_nav: 1.041667,
+      },
+      {
+        snapshot_date: '2026-12-08',
+        scope: 'all',
+        total_value_cny: 655000,
+        total_cost_cny: 630000,
+        total_pnl_cny: 25000,
+        daily_pnl_cny: 5000,
+        return_pct: 36.45,
+        unit_nav: 1.3645,
+      },
+    ];
+
+    const stats = buildComparisonSeries({
+      snapshots,
+      benchmarks: [],
+      scope: 'all',
+      selectedBenchmarks: [],
+      startDate: '2026-12-07',
+      endDate: '2026-12-08',
+    });
+
+    // Pure profit in period is exactly +5,000 (not +155,000!)
+    expect(stats.portfolioPeriodProfitCny).toBeCloseTo(5000, 2);
+    // Period return is 5,000 / 650,000 = +0.77% (not +31%!)
+    expect(stats.portfolioPeriodReturnPct).toBeCloseTo(0.77, 2);
+
+    const liveNav = computeLiveUnitNav({
+      snapshots: [snapshots[0]],
+      scope: 'all',
+      todayDate: '2026-12-08',
+      totalValueCny: 650000,
+      totalCostCny: 630000,
+      realizedPnlCny: 0,
+    });
+    // Zero real profit change when adding 150k cash/receivable -> unitNav unchanged!
+    expect(liveNav).toBeCloseTo(1.041667, 5);
+  });
+
+  it('anchors custom/week/month range to prior closing snapshot so first day return & profit are included', () => {
+    const snapshots: PortfolioSnapshot[] = [
+      { snapshot_date: '2026-11-30', scope: 'all', total_value_cny: 100000, total_cost_cny: 100000, total_pnl_cny: 0, daily_pnl_cny: 0, return_pct: 0 },
+      { snapshot_date: '2026-12-01', scope: 'all', total_value_cny: 102000, total_cost_cny: 100000, total_pnl_cny: 2000, daily_pnl_cny: 2000, return_pct: 2 },
+      { snapshot_date: '2026-12-02', scope: 'all', total_value_cny: 105000, total_cost_cny: 100000, total_pnl_cny: 5000, daily_pnl_cny: 3000, return_pct: 5 },
+    ];
+    const benchmarks: BenchmarkPoint[] = [
+      { benchmark_code: 'CSI300', trade_date: '2026-11-30', close_price: 4000 },
+      { benchmark_code: 'CSI300', trade_date: '2026-12-01', close_price: 4040 },
+      { benchmark_code: 'CSI300', trade_date: '2026-12-02', close_price: 4120 },
+    ];
+
+    // Month range 2026-12-01 ~ 2026-12-02 should measure from 2026-11-30 close (including Dec 1's +2%)
+    const stats = buildComparisonSeries({
+      snapshots,
+      benchmarks,
+      scope: 'all',
+      selectedBenchmarks: ['CSI300'],
+      startDate: '2026-12-01',
+      endDate: '2026-12-02',
+    });
+
+    expect(stats.baselineDate).toBe('2026-11-30');
+    expect(stats.series).toHaveLength(3);
+    expect(stats.series[0].portfolioReturnPct).toBe(0);
+    expect(stats.series[0].portfolioProfitCny).toBe(0);
+    expect(stats.series[1].portfolioReturnPct).toBeCloseTo(2, 2);
+    expect(stats.series[1].portfolioProfitCny).toBeCloseTo(2000, 2);
+    expect(stats.portfolioPeriodReturnPct).toBeCloseTo(5, 2);
+    expect(stats.portfolioPeriodProfitCny).toBeCloseTo(5000, 2);
+    expect(stats.benchmarkReturns.CSI300.periodReturnPct).toBeCloseTo(3, 2);
+    expect(stats.isClippedToHistory).toBe(false);
+  });
+
+  it('computes accurate today return, profit, and benchmark 1-day return for 今日 preset', () => {
+    const snapshots: PortfolioSnapshot[] = [
+      { snapshot_date: '2026-12-07', scope: 'all', total_value_cny: 200000, total_cost_cny: 190000, total_pnl_cny: 10000, daily_pnl_cny: 500, return_pct: 5.26 },
+    ];
+    const benchmarks: BenchmarkPoint[] = [
+      { benchmark_code: 'SP500', trade_date: '2026-12-04', close_price: 6000 },
+      { benchmark_code: 'SP500', trade_date: '2026-12-07', close_price: 6060 },
+    ];
+
+    const stats = buildComparisonSeries({
+      snapshots,
+      benchmarks,
+      scope: 'all',
+      selectedBenchmarks: ['SP500'],
+      startDate: '2026-12-08',
+      endDate: '2026-12-08',
+      liveToday: {
+        date: '2026-12-08',
+        totalValueCny: 203000,
+        returnPct: 6.84,
+        totalCostCny: 190000,
+        realizedPnlCny: 0,
+        dailyPnlCny: 3000,
+        dailyPnlPct: 1.5,
+      },
+    });
+
+    expect(stats.series).toHaveLength(2);
+    expect(stats.series[0].date).toBe('昨收');
+    expect(stats.series[0].portfolioReturnPct).toBe(0);
+    expect(stats.series[0].portfolioProfitCny).toBe(0);
+    expect(stats.portfolioPeriodReturnPct).toBeCloseTo(1.5, 2);
+    expect(stats.portfolioPeriodProfitCny).toBeCloseTo(3000, 2);
+    expect(stats.benchmarkReturns.SP500.periodReturnPct).toBeCloseTo(1, 2);
   });
 
   it('uses live online fund NAV for 6-digit FIXED bond fund and pins personal receivables at face value', () => {

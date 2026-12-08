@@ -260,7 +260,18 @@ export function summarizePortfolio(enriched: EnrichedHolding[]): PortfolioSummar
   };
 }
 
-export type TimeframePreset = '7d' | '1m' | '3m' | '6m' | 'ytd' | '1y' | 'all' | 'custom';
+export type TimeframePreset =
+  | 'today'
+  | 'week'
+  | 'month'
+  | 'ytd'
+  | '7d'
+  | '1m'
+  | '3m'
+  | '6m'
+  | '1y'
+  | 'all'
+  | 'custom';
 
 export function resolvePresetStartDate(preset: TimeframePreset, referenceDateIso: string): string | null {
   const ref = new Date(`${referenceDateIso}T00:00:00Z`);
@@ -268,6 +279,19 @@ export function resolvePresetStartDate(preset: TimeframePreset, referenceDateIso
 
   const d = new Date(ref);
   switch (preset) {
+    case 'today':
+      return referenceDateIso;
+    case 'week': {
+      // China week starts on Monday (Mon=0 ... Sun=6)
+      const diffToMonday = (d.getUTCDay() + 6) % 7;
+      d.setUTCDate(d.getUTCDate() - diffToMonday);
+      return d.toISOString().slice(0, 10);
+    }
+    case 'month': {
+      const yyyy = d.getUTCFullYear();
+      const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+      return `${yyyy}-${mm}-01`;
+    }
     case '7d':
       d.setUTCDate(d.getUTCDate() - 7);
       return d.toISOString().slice(0, 10);
@@ -309,6 +333,103 @@ export function resolveSnapshotUnitNav(snapshot: Pick<PortfolioSnapshot, 'unit_n
   return Math.max(0.01, 1 + (Number(snapshot.return_pct) || 0) / 100);
 }
 
+interface NormalizedSnapshotPoint {
+  date: string;
+  value: number;
+  cost: number;
+  totalPnl: number;
+  dailyPnl: number;
+  rawUnitNav: number;
+  unitNav: number;
+}
+
+function resolveSnapshotTotalPnl(s: PortfolioSnapshot): number {
+  if (s.total_pnl_cny != null && Number.isFinite(Number(s.total_pnl_cny))) {
+    return Number(s.total_pnl_cny);
+  }
+  return (
+    (Number(s.total_value_cny) || 0) -
+    (Number(s.total_cost_cny) || 0) +
+    (Number(s.realized_pnl_cny) || 0)
+  );
+}
+
+/**
+ * Reconstructs continuous cashflow-immune Unit NAV across snapshots.
+ *
+ * Between consecutive snapshots S_{i-1} -> S_i:
+ *   stepPnl = S_i.totalPnl - S_{i-1}.totalPnl
+ *   impliedFlow = (S_i.value - S_{i-1}.value) - stepPnl
+ *
+ * Notice that `prevVal + impliedFlow + stepPnl === currVal` holds identically:
+ * - Adding Cash / Receivables / new cost basis increases `value` and `cost` equally,
+ *   so `stepPnl = 0`, `impliedFlow = +delta`, and `unitNav` stays 100% unchanged!
+ * - Rebalancing Stock A -> Stock B converts unrealized PnL into realized PnL,
+ *   so `totalPnl` is continuous and `unitNav` has zero jump!
+ * - Explicit external deposits/withdrawals are naturally captured in `impliedFlow`
+ *   (and fall back to `cashFlows` if historical cost basis is absent).
+ */
+function reconstructUnitNavSeries(
+  rawPoints: Omit<NormalizedSnapshotPoint, 'unitNav'>[],
+  cashFlows: CashFlow[] = [],
+  scope: ScopeKey = 'all'
+): NormalizedSnapshotPoint[] {
+  if (rawPoints.length === 0) return [];
+  const sorted = [...rawPoints].sort((a, b) => a.date.localeCompare(b.date));
+  const result: NormalizedSnapshotPoint[] = [];
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    const cur = sorted[i];
+    if (i === 0) {
+      let initNav = cur.rawUnitNav;
+      if (cur.cost > 0 && Number.isFinite(cur.totalPnl)) {
+        const derived = (cur.cost + cur.totalPnl) / cur.cost;
+        if (derived > 0.01) initNav = derived;
+      }
+      result.push({ ...cur, unitNav: Number(Math.max(0.01, initNav).toFixed(6)) });
+      continue;
+    }
+
+    const prev = result[i - 1];
+    let nextNav = prev.unitNav;
+
+    if (prev.value > 0 && cur.value > 0) {
+      if (prev.cost > 0 && cur.cost > 0) {
+        const stepPnl = cur.totalPnl - prev.totalPnl;
+        const impliedFlow = cur.value - prev.value - stepPnl;
+        const capitalBase = prev.value + impliedFlow;
+        if (capitalBase > 1e-6) {
+          nextNav = Math.max(0.01, prev.unitNav * (1 + stepPnl / capitalBase));
+        } else {
+          // Extreme withdrawal exceeding prior value; fall back to cost-based step
+          const fallbackBase = Math.max(cur.cost, cur.value);
+          if (fallbackBase > 1e-6) {
+            nextNav = Math.max(0.01, prev.unitNav * (1 + stepPnl / fallbackBase));
+          }
+        }
+      } else {
+        let netCfCny = 0;
+        for (const cf of cashFlows) {
+          if (!(prev.date < cf.flow_date && cf.flow_date <= cur.date)) continue;
+          if (scope !== 'all' && cf.owner !== scope) continue;
+          const amt = Math.abs(Number(cf.amount_cny) || 0);
+          netCfCny += cf.flow_type === 'withdraw' ? -amt : amt;
+        }
+        const prevShares = prev.unitNav > 0 ? prev.value / prev.unitNav : 0;
+        const deltaShares = prev.unitNav > 0 ? netCfCny / prev.unitNav : 0;
+        const netShares = prevShares + deltaShares;
+        if (netShares > 1e-6) {
+          nextNav = Math.max(0.01, cur.value / netShares);
+        }
+      }
+    }
+
+    result.push({ ...cur, unitNav: Number(nextNav.toFixed(6)) });
+  }
+
+  return result;
+}
+
 export function computeLiveUnitNav(params: {
   snapshots: PortfolioSnapshot[];
   cashFlows?: CashFlow[];
@@ -327,35 +448,34 @@ export function computeLiveUnitNav(params: {
     )
     .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date));
 
-  const prev = earlier.length > 0 ? earlier[earlier.length - 1] : null;
-  if (prev) {
-    const prevDate = prev.snapshot_date;
-    const prevVal = Number(prev.total_value_cny) || 0;
-    const prevNav = resolveSnapshotUnitNav(prev);
-    const prevShares =
-      prev.net_shares != null && Number(prev.net_shares) > 0
-        ? Number(prev.net_shares)
-        : prevNav > 0
-          ? prevVal / prevNav
-          : 0;
+  const realized = Number(params.realizedPnlCny) || 0;
+  const liveTotalPnl = params.totalValueCny - params.totalCostCny + realized;
 
-    let netCfCny = 0;
-    for (const cf of params.cashFlows || []) {
-      if (!(prevDate < cf.flow_date && cf.flow_date <= params.todayDate)) continue;
-      if (params.scope !== 'all' && cf.owner !== params.scope) continue;
-      const amt = Math.abs(Number(cf.amount_cny) || 0);
-      netCfCny += cf.flow_type === 'withdraw' ? -amt : amt;
+  if (earlier.length > 0) {
+    const rawSeries: Omit<NormalizedSnapshotPoint, 'unitNav'>[] = earlier.map((s) => ({
+      date: s.snapshot_date,
+      value: Number(s.total_value_cny) || 0,
+      cost: Number(s.total_cost_cny) || 0,
+      totalPnl: resolveSnapshotTotalPnl(s),
+      dailyPnl: Number(s.daily_pnl_cny) || 0,
+      rawUnitNav: resolveSnapshotUnitNav(s),
+    }));
+
+    if (params.totalValueCny > 0) {
+      rawSeries.push({
+        date: params.todayDate,
+        value: params.totalValueCny,
+        cost: params.totalCostCny,
+        totalPnl: liveTotalPnl,
+        dailyPnl: 0,
+        rawUnitNav: 1,
+      });
     }
 
-    const deltaShares = prevNav > 0 ? netCfCny / prevNav : 0;
-    const netShares = prevShares + deltaShares;
-    if (netShares > 1e-6 && params.totalValueCny > 0) {
-      return params.totalValueCny / netShares;
-    }
-    return prevNav;
+    const chained = reconstructUnitNavSeries(rawSeries, params.cashFlows, params.scope);
+    return chained[chained.length - 1]?.unitNav ?? 1;
   }
 
-  const realized = Number(params.realizedPnlCny) || 0;
   if (params.totalCostCny > 0) {
     return Math.max(0.01, (params.totalValueCny + realized) / params.totalCostCny);
   }
@@ -367,6 +487,7 @@ export interface ComparisonChartPoint {
   fullDate: string;
   portfolioValue: number;
   portfolioReturnPct: number;
+  portfolioProfitCny: number;
   unitNav: number;
   [benchmarkKey: string]: string | number | undefined;
 }
@@ -375,16 +496,26 @@ export interface ComparisonStats {
   series: ComparisonChartPoint[];
   startDate: string;
   endDate: string;
+  baselineDate: string;
+  isClippedToHistory: boolean;
   portfolioPeriodReturnPct: number;
+  portfolioPeriodProfitCny: number;
   latestUnitNav: number;
   maxDrawdownPct: number;
   benchmarkReturns: Record<string, { periodReturnPct: number; alphaPct: number }>;
 }
 
 /**
- * Builds an aligned comparison series between Portfolio snapshots and selected Benchmarks,
- * using continuous Fund Unit NAV (基金净值法) and re-basing BOTH portfolio and benchmarks
- * to 0.00% at the chosen start date.
+ * Builds an aligned comparison series between Portfolio snapshots and selected Benchmarks.
+ *
+ * Key guarantees:
+ * 1. Reconstructs continuous cashflow-immune Unit NAV from snapshots so adding Cash /
+ *    Receivables or rebalancing never creates fake return spikes.
+ * 2. Measures period return & pure cumulative profit (收益值) from the closing baseline
+ *    strictly BEFORE `startDate` when available, so `本周`/`本月`/`本年`/custom ranges
+ *    include the first day's full return instead of dropping it.
+ * 3. For `今日` (single-day today range) or Day-1 accounts with only 1 snapshot, uses
+ *    exact live daily PnL/return and benchmarks' latest 1-day return instead of 0.00%.
  */
 export function buildComparisonSeries(params: {
   snapshots: PortfolioSnapshot[];
@@ -401,75 +532,72 @@ export function buildComparisonSeries(params: {
     unitNav?: number;
     totalCostCny?: number;
     realizedPnlCny?: number;
+    dailyPnlCny?: number;
+    dailyPnlPct?: number;
   };
 }): ComparisonStats {
-  const scoped = params.snapshots
+  const rawScoped: Omit<NormalizedSnapshotPoint, 'unitNav'>[] = params.snapshots
     .filter((s) => s.scope === params.scope)
     .map((s) => ({
       date: s.snapshot_date,
       value: Number(s.total_value_cny) || 0,
-      unitNav: resolveSnapshotUnitNav(s),
+      cost: Number(s.total_cost_cny) || 0,
+      totalPnl: resolveSnapshotTotalPnl(s),
+      dailyPnl: Number(s.daily_pnl_cny) || 0,
+      rawUnitNav: resolveSnapshotUnitNav(s),
     }))
     .sort((a, b) => a.date.localeCompare(b.date));
 
   if (params.liveToday && params.liveToday.totalValueCny > 0) {
-    const liveUnitNav =
-      params.liveToday.unitNav != null && params.liveToday.unitNav > 0
-        ? params.liveToday.unitNav
-        : computeLiveUnitNav({
-            snapshots: params.snapshots,
-            cashFlows: params.cashFlows,
-            scope: params.scope,
-            todayDate: params.liveToday.date,
-            totalValueCny: params.liveToday.totalValueCny,
-            totalCostCny: params.liveToday.totalCostCny ?? 0,
-            realizedPnlCny: params.liveToday.realizedPnlCny ?? 0,
-          });
-    const idx = scoped.findIndex((p) => p.date === params.liveToday!.date);
-    const liveEntry = {
+    const realized = Number(params.liveToday.realizedPnlCny) || 0;
+    const cost = Number(params.liveToday.totalCostCny) || 0;
+    const liveEntry: Omit<NormalizedSnapshotPoint, 'unitNav'> = {
       date: params.liveToday.date,
       value: Math.round(params.liveToday.totalValueCny * 100) / 100,
-      unitNav: Number(liveUnitNav.toFixed(6)),
+      cost,
+      totalPnl: Math.round((params.liveToday.totalValueCny - cost + realized) * 100) / 100,
+      dailyPnl: Number(params.liveToday.dailyPnlCny) || 0,
+      rawUnitNav:
+        params.liveToday.unitNav != null && params.liveToday.unitNav > 0
+          ? params.liveToday.unitNav
+          : 1,
     };
-    if (idx >= 0) scoped[idx] = liveEntry;
-    else scoped.push(liveEntry);
-    scoped.sort((a, b) => a.date.localeCompare(b.date));
+    const idx = rawScoped.findIndex((p) => p.date === params.liveToday!.date);
+    if (idx >= 0) rawScoped[idx] = liveEntry;
+    else rawScoped.push(liveEntry);
+    rawScoped.sort((a, b) => a.date.localeCompare(b.date));
+  }
+
+  const scoped = reconstructUnitNavSeries(rawScoped, params.cashFlows, params.scope);
+
+  // Normalize requested date range in case startDate > endDate
+  let reqStart = params.startDate || null;
+  let reqEnd = params.endDate || null;
+  if (reqStart && reqEnd && reqStart > reqEnd) {
+    const tmp = reqStart;
+    reqStart = reqEnd;
+    reqEnd = tmp;
   }
 
   const filtered = scoped.filter((p) => {
-    if (params.startDate && p.date < params.startDate) return false;
-    if (params.endDate && p.date > params.endDate) return false;
+    if (reqStart && p.date < reqStart) return false;
+    if (reqEnd && p.date > reqEnd) return false;
     return true;
   });
-
-  if (filtered.length === 0) {
-    return {
-      series: [],
-      startDate: params.startDate || '',
-      endDate: params.endDate || '',
-      portfolioPeriodReturnPct: 0,
-      latestUnitNav: 1,
-      maxDrawdownPct: 0,
-      benchmarkReturns: {},
-    };
-  }
-
-  const startDate = filtered[0].date;
-  const endDate = filtered[filtered.length - 1].date;
-  const baseNavFactor = filtered[0].unitNav;
 
   // Group benchmark prices by code and sort by date
   const benchSorted = new Map<string, { date: string; close: number }[]>();
   for (const row of params.benchmarks) {
+    const close = Number(row.close_price);
+    if (!Number.isFinite(close) || close <= 0) continue;
     const list = benchSorted.get(row.benchmark_code) || [];
-    list.push({ date: row.trade_date, close: Number(row.close_price) });
+    list.push({ date: row.trade_date, close });
     benchSorted.set(row.benchmark_code, list);
   }
   for (const list of benchSorted.values()) {
     list.sort((a, b) => a.date.localeCompare(b.date));
   }
 
-  // Helper: latest price on or before targetDate (or earliest after if none before)
   function lookupPriceOnOrBefore(
     list: { date: string; close: number }[],
     targetDate: string
@@ -484,20 +612,143 @@ export function buildComparisonSeries(params: {
     return list[0].close;
   }
 
+  function lookupLatestOneDayReturn(
+    list: { date: string; close: number }[],
+    targetDate: string
+  ): number | null {
+    if (list.length < 2) return null;
+    let lastIdx = -1;
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i].date <= targetDate) lastIdx = i;
+      else break;
+    }
+    if (lastIdx < 1) return null;
+    const prev = list[lastIdx - 1].close;
+    const cur = list[lastIdx].close;
+    if (prev <= 0) return null;
+    return Number((((cur - prev) / prev) * 100).toFixed(2));
+  }
+
+  if (filtered.length === 0) {
+    return {
+      series: [],
+      startDate: reqStart || '',
+      endDate: reqEnd || '',
+      baselineDate: '',
+      isClippedToHistory: false,
+      portfolioPeriodReturnPct: 0,
+      portfolioPeriodProfitCny: 0,
+      latestUnitNav: scoped[scoped.length - 1]?.unitNav ?? 1,
+      maxDrawdownPct: 0,
+      benchmarkReturns: {},
+    };
+  }
+
+  const prevSnapshot = reqStart
+    ? [...scoped].reverse().find((p) => p.date < reqStart!) || null
+    : null;
+
+  const isTodayOnly = Boolean(
+    params.liveToday &&
+      reqStart &&
+      reqEnd &&
+      reqStart === params.liveToday.date &&
+      reqEnd === params.liveToday.date
+  );
+  const isSingleDayLiveFallback = Boolean(
+    !prevSnapshot &&
+      filtered.length === 1 &&
+      params.liveToday &&
+      filtered[0].date === params.liveToday.date
+  );
+
+  // Special handling for `今日` (single-day today view) or Day-1 accounts:
+  // Use exact live mark-to-market daily PnL / return + benchmarks' latest 1-day return
+  if ((isTodayOnly || isSingleDayLiveFallback) && params.liveToday) {
+    const todayPoint = filtered[filtered.length - 1];
+    const dailyProfitCny = Number((params.liveToday.dailyPnlCny ?? todayPoint.dailyPnl ?? 0).toFixed(2));
+    const prevValueApprox = todayPoint.value - dailyProfitCny;
+    const dailyReturnPct =
+      params.liveToday.dailyPnlPct != null && Number.isFinite(params.liveToday.dailyPnlPct)
+        ? Number(params.liveToday.dailyPnlPct.toFixed(2))
+        : prevValueApprox > 0
+          ? Number(((dailyProfitCny / prevValueApprox) * 100).toFixed(2))
+          : 0;
+
+    const baselinePoint: ComparisonChartPoint = {
+      date: '昨收',
+      fullDate: prevSnapshot?.date || '昨日收盘',
+      portfolioValue: Math.round(prevValueApprox),
+      portfolioReturnPct: 0,
+      portfolioProfitCny: 0,
+      unitNav: Number((prevSnapshot?.unitNav ?? todayPoint.unitNav).toFixed(4)),
+    };
+    const currentPoint: ComparisonChartPoint = {
+      date: todayPoint.date.slice(5),
+      fullDate: todayPoint.date,
+      portfolioValue: Math.round(todayPoint.value),
+      portfolioReturnPct: dailyReturnPct,
+      portfolioProfitCny: dailyProfitCny,
+      unitNav: Number(todayPoint.unitNav.toFixed(4)),
+    };
+
+    const benchmarkReturns: Record<string, { periodReturnPct: number; alphaPct: number }> = {};
+    for (const code of params.selectedBenchmarks) {
+      const list = benchSorted.get(code) || [];
+      const bRet = lookupLatestOneDayReturn(list, todayPoint.date);
+      if (bRet != null) {
+        baselinePoint[code] = 0;
+        currentPoint[code] = bRet;
+        benchmarkReturns[code] = {
+          periodReturnPct: bRet,
+          alphaPct: Number((dailyReturnPct - bRet).toFixed(2)),
+        };
+      }
+    }
+
+    return {
+      series: [baselinePoint, currentPoint],
+      startDate: todayPoint.date,
+      endDate: todayPoint.date,
+      baselineDate: prevSnapshot?.date || '昨日收盘',
+      isClippedToHistory: Boolean(reqStart && !isTodayOnly && todayPoint.date > reqStart),
+      portfolioPeriodReturnPct: dailyReturnPct,
+      portfolioPeriodProfitCny: dailyProfitCny,
+      latestUnitNav: todayPoint.unitNav,
+      maxDrawdownPct: dailyReturnPct < 0 ? dailyReturnPct : 0,
+      benchmarkReturns,
+    };
+  }
+
+  // Multi-day or historical range:
+  // If a closing snapshot strictly before `reqStart` exists, anchor to it so the first day's
+  // return inside `[reqStart, reqEnd]` is fully captured instead of zeroed out!
+  const usePrevAnchor = Boolean(prevSnapshot);
+  const baseline = prevSnapshot || filtered[0];
+  const plotPoints = usePrevAnchor ? [baseline, ...filtered] : filtered;
+
+  const startDate = filtered[0].date;
+  const endDate = filtered[filtered.length - 1].date;
+  const baselineDate = baseline.date;
+  const baseNavFactor = baseline.unitNav;
+  const baseTotalPnl = baseline.totalPnl;
+
   const benchBasePrice: Record<string, number> = {};
   for (const code of params.selectedBenchmarks) {
     const list = benchSorted.get(code) || [];
-    const base = lookupPriceOnOrBefore(list, startDate);
+    const base = lookupPriceOnOrBefore(list, baselineDate);
     if (base && base > 0) benchBasePrice[code] = base;
   }
 
   let peakFactor = 1;
   let maxDrawdown = 0;
 
-  const series: ComparisonChartPoint[] = filtered.map((p) => {
+  const series: ComparisonChartPoint[] = plotPoints.map((p, idx) => {
+    const isAnchor = idx === 0;
     const curFactor = p.unitNav;
-    const relFactor = baseNavFactor > 0 ? curFactor / baseNavFactor : 1;
-    const relReturnPct = Number(((relFactor - 1) * 100).toFixed(2));
+    const relFactor = isAnchor ? 1 : baseNavFactor > 0 ? curFactor / baseNavFactor : 1;
+    const relReturnPct = isAnchor ? 0 : Number(((relFactor - 1) * 100).toFixed(2));
+    const profitCny = isAnchor ? 0 : Number((p.totalPnl - baseTotalPnl).toFixed(2));
 
     if (relFactor > peakFactor) peakFactor = relFactor;
     const dd = peakFactor > 0 ? ((relFactor - peakFactor) / peakFactor) * 100 : 0;
@@ -508,6 +759,7 @@ export function buildComparisonSeries(params: {
       fullDate: p.date,
       portfolioValue: Math.round(p.value),
       portfolioReturnPct: relReturnPct,
+      portfolioProfitCny: profitCny,
       unitNav: Number(p.unitNav.toFixed(4)),
     };
 
@@ -516,7 +768,7 @@ export function buildComparisonSeries(params: {
       const list = benchSorted.get(code) || [];
       const cur = lookupPriceOnOrBefore(list, p.date);
       if (base && cur) {
-        point[code] = Number((((cur - base) / base) * 100).toFixed(2));
+        point[code] = isAnchor ? 0 : Number((((cur - base) / base) * 100).toFixed(2));
       }
     }
     return point;
@@ -524,6 +776,7 @@ export function buildComparisonSeries(params: {
 
   const lastPoint = series[series.length - 1];
   const portfolioPeriodReturnPct = lastPoint.portfolioReturnPct;
+  const portfolioPeriodProfitCny = lastPoint.portfolioProfitCny;
   const benchmarkReturns: Record<string, { periodReturnPct: number; alphaPct: number }> = {};
   for (const code of params.selectedBenchmarks) {
     const val = lastPoint[code];
@@ -539,7 +792,10 @@ export function buildComparisonSeries(params: {
     series,
     startDate,
     endDate,
+    baselineDate,
+    isClippedToHistory: Boolean(reqStart && !prevSnapshot && filtered[0].date > reqStart),
     portfolioPeriodReturnPct,
+    portfolioPeriodProfitCny,
     latestUnitNav: filtered[filtered.length - 1].unitNav,
     maxDrawdownPct: Number(maxDrawdown.toFixed(2)),
     benchmarkReturns,
