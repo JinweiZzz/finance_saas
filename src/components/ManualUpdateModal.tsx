@@ -10,7 +10,7 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { formatMoney, formatPct, pnlColorClass } from '../lib/calculations';
+import { formatMoney, formatPct, isReceivableHolding, pnlColorClass } from '../lib/calculations';
 import type {
   AppSettings,
   EnrichedHolding,
@@ -97,7 +97,7 @@ export function ManualUpdateModal({
     owner === 'me' ? settings.me_label : owner === 'partner' ? settings.partner_label : settings.joint_label;
 
   const manualCandidates = useMemo(() => {
-    const nonCash = allEnrichedHoldings.filter((h) => h.market !== 'CASH');
+    const nonCash = allEnrichedHoldings.filter((h) => h.market !== 'CASH' && !isReceivableHolding(h));
     if (showAllHoldings) return nonCash;
     return nonCash.filter(
       (h) =>

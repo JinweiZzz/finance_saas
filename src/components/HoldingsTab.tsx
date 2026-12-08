@@ -6,6 +6,7 @@ import {
   Banknote,
   BookOpen,
   Edit3,
+  HandCoins,
   Plus,
   RefreshCcw,
   Search,
@@ -18,6 +19,7 @@ import {
 import {
   formatMoney,
   formatPct,
+  isReceivableHolding,
   pnlColorClass,
 } from '../lib/calculations';
 import type {
@@ -93,7 +95,7 @@ export function HoldingsTab({
   onOpenManualUpdate,
   onOpenSymbolNotes,
 }: HoldingsTabProps) {
-  const [platformFilter, setPlatformFilter] = useState<'all' | 'cash' | PlatformKey>('all');
+  const [platformFilter, setPlatformFilter] = useState<'all' | 'cash' | 'receivable' | PlatformKey>('all');
   const [search, setSearch] = useState('');
   const [showImport, setShowImport] = useState(false);
 
@@ -133,6 +135,18 @@ export function HoldingsTab({
     note: '',
   });
 
+  const [receivableModalOpen, setReceivableModalOpen] = useState(false);
+  const [repayAmount, setRepayAmount] = useState('');
+  const [receivableForm, setReceivableForm] = useState({
+    id: '',
+    symbol: '',
+    owner: 'me' as OwnerKey,
+    currency: 'CNY' as CurrencyCode,
+    name: '',
+    amount: '',
+    note: '',
+  });
+
   const hide = prefs.hideAmounts;
   const scheme = prefs.colorScheme;
 
@@ -144,6 +158,8 @@ export function HoldingsTab({
     return holdings.filter((h) => {
       if (platformFilter === 'cash') {
         if (h.market !== 'CASH' && h.underlying_class !== 'CASH') return false;
+      } else if (platformFilter === 'receivable') {
+        if (!isReceivableHolding(h)) return false;
       } else if (platformFilter !== 'all' && h.platform !== platformFilter) {
         return false;
       }
@@ -231,6 +247,84 @@ export function HoldingsTab({
         is_active: amt > 0,
       });
       setCashModalOpen(false);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const receivableCards = useMemo(() => {
+    const owners: OwnerKey[] = scope === 'all' ? ['me', 'partner', 'joint'] : [scope];
+    return owners.map((ownerKey) => {
+      const items = allEnrichedHoldings.filter(
+        (h) => h.owner === ownerKey && isReceivableHolding(h)
+      );
+      const totalCny = items.reduce((sum, item) => sum + item.marketValueCny, 0);
+      return {
+        owner: ownerKey,
+        label: ownerLabel(ownerKey),
+        totalCny,
+        items,
+      };
+    });
+  }, [allEnrichedHoldings, scope, settings]);
+
+  function openReceivableModal(ownerKey: OwnerKey, existing?: EnrichedHolding) {
+    setRepayAmount('');
+    if (existing) {
+      setReceivableForm({
+        id: existing.id,
+        symbol: existing.symbol,
+        owner: existing.owner,
+        currency: existing.currency,
+        name: existing.name,
+        amount: String(existing.shares),
+        note: existing.notes || '',
+      });
+    } else {
+      setReceivableForm({
+        id: '',
+        symbol: '',
+        owner: ownerKey,
+        currency: 'CNY',
+        name: '',
+        amount: '',
+        note: '',
+      });
+    }
+    setReceivableModalOpen(true);
+  }
+
+  async function handleSaveReceivable(e: FormEvent, overrideAmount?: number) {
+    e.preventDefault();
+    const amt = overrideAmount !== undefined ? overrideAmount : Number(receivableForm.amount);
+    if (!Number.isFinite(amt) || amt < 0) return;
+    const cleanName = receivableForm.name.trim();
+    if (!cleanName) return;
+
+    setSaving(true);
+    try {
+      const sym =
+        receivableForm.symbol ||
+        `LOAN_${receivableForm.owner.toUpperCase()}_${Date.now().toString(36).toUpperCase()}`;
+
+      await onSaveHolding({
+        id: receivableForm.id || undefined,
+        owner: receivableForm.owner,
+        platform: 'other',
+        symbol: sym,
+        name: cleanName,
+        market: 'FIXED',
+        underlying_class: 'OTHER',
+        currency: receivableForm.currency,
+        shares: Number(amt.toFixed(2)),
+        avg_cost: 1,
+        manual_price: 1,
+        quote_symbol: sym,
+        tags: ['债权', 'receivable'],
+        notes: receivableForm.note.trim(),
+        is_active: amt > 0,
+      });
+      setReceivableModalOpen(false);
     } finally {
       setSaving(false);
     }
@@ -492,6 +586,66 @@ export function HoldingsTab({
         </div>
       </div>
 
+      <div className="rounded-2xl bg-white border border-slate-200/80 p-4 shadow-xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <HandCoins className="w-4 h-4 text-amber-600" />
+            <h3 className="text-sm font-semibold text-slate-900">对外债权 / 借出款（借给别人的钱）</h3>
+          </div>
+          <span className="text-[11px] text-slate-400">
+            独立于现金与债券基金记录每笔借出本金，计入总资产，支持部分还款与一键结清
+          </span>
+        </div>
+
+        <div className={`grid grid-cols-1 ${receivableCards.length >= 3 ? 'md:grid-cols-3' : receivableCards.length === 2 ? 'md:grid-cols-2' : ''} gap-3`}>
+          {receivableCards.map((card) => (
+            <div
+              key={card.owner}
+              className="rounded-xl border border-amber-200/70 bg-amber-50/35 p-3.5 flex flex-col justify-between gap-2.5"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-xs font-medium text-slate-600">{card.label} 的对外债权</div>
+                  <div className="text-lg font-bold text-slate-900 mt-0.5">
+                    {formatMoney(card.totalCny, 'CNY', { hide })}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openReceivableModal(card.owner)}
+                  className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-medium cursor-pointer shrink-0"
+                >
+                  + 记一笔借出
+                </button>
+              </div>
+
+              {card.items.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {card.items.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => openReceivableModal(card.owner, item)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-amber-200 hover:border-amber-400 text-[11px] text-slate-700 cursor-pointer"
+                      title={item.notes ? `${item.notes}（点击编辑或记录还款）` : '点击编辑或记录还款'}
+                    >
+                      <span>{item.name}</span>
+                      <span className="font-semibold text-amber-700">
+                        {formatMoney(item.shares, item.currency, { hide })}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-[11px] text-slate-400">
+                  暂无未结清借出款，点右上角可记录借给亲友/他人的款项
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+
       <div className="rounded-2xl bg-white border border-slate-200/80 p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="relative">
@@ -577,6 +731,17 @@ export function HoldingsTab({
           >
             现金
           </button>
+          <button
+            type="button"
+            onClick={() => setPlatformFilter('receivable')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
+              platformFilter === 'receivable'
+                ? 'bg-amber-600 text-white'
+                : 'bg-amber-50 text-amber-700 hover:bg-amber-100'
+            }`}
+          >
+            债权/借出
+          </button>
         </div>
       </div>
 
@@ -614,9 +779,15 @@ export function HoldingsTab({
                         <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
                           {ownerLabel(h.owner)}
                         </span>
-                        <span className="text-slate-400">
-                          {UNDERLYING_META[h.underlying_class].label}
-                        </span>
+                        {isReceivableHolding(h) ? (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-medium">
+                            对外债权/借出
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">
+                            {UNDERLYING_META[h.underlying_class].label}
+                          </span>
+                        )}
                       </div>
                     </td>
 
@@ -709,8 +880,8 @@ export function HoldingsTab({
                         </button>
                         <button
                           type="button"
-                          title="编辑持仓"
-                          onClick={() => openEdit(h)}
+                          title={isReceivableHolding(h) ? '编辑债权 / 记录还款' : '编辑持仓'}
+                          onClick={() => (isReceivableHolding(h) ? openReceivableModal(h.owner, h) : openEdit(h))}
                           className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
                         >
                           <Edit3 className="w-3.5 h-3.5" />
@@ -1407,6 +1578,172 @@ export function HoldingsTab({
               <button type="submit" disabled={saving} className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium cursor-pointer">
                 {saving ? '保存中...' : '保存现金余额'}
               </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {receivableModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleSaveReceivable(e)}
+            className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <HandCoins className="w-4 h-4 text-amber-600" />
+                <h3 className="text-sm font-semibold text-slate-900">
+                  {receivableForm.id ? '更新对外债权 / 记录还款' : '记录一笔对外债权（借出款）'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReceivableModalOpen(false)}
+                className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4 text-slate-500" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 mb-1 font-medium">债权归属人</label>
+                  <select
+                    value={receivableForm.owner}
+                    onChange={(e) => setReceivableForm({ ...receivableForm, owner: e.target.value as OwnerKey })}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
+                  >
+                    <option value="me">{settings.me_label}</option>
+                    <option value="partner">{settings.partner_label}</option>
+                    <option value="joint">{settings.joint_label}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1 font-medium">币种</label>
+                  <select
+                    value={receivableForm.currency}
+                    onChange={(e) => setReceivableForm({ ...receivableForm, currency: e.target.value as CurrencyCode })}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
+                  >
+                    <option value="CNY">CNY (人民币)</option>
+                    <option value="USD">USD (美元)</option>
+                    <option value="HKD">HKD (港币)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-600 mb-1 font-medium">借款人 / 债权名称</label>
+                <input
+                  required
+                  value={receivableForm.name}
+                  onChange={(e) => setReceivableForm({ ...receivableForm, name: e.target.value })}
+                  placeholder="例如：借给小明（买房周转）/ 借给表哥"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+              </div>
+
+              <div>
+                <label className="block text-slate-600 mb-1 font-medium">当前未还本金金额</label>
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  required
+                  placeholder="如 20000（填 0 表示已还清归档）"
+                  value={receivableForm.amount}
+                  onChange={(e) => setReceivableForm({ ...receivableForm, amount: e.target.value })}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+                {Number(receivableForm.amount) > 0 && receivableForm.currency !== 'CNY' && (
+                  <div className="mt-1 text-[11px] text-slate-500">
+                    按当前汇率折算约：
+                    <span className="font-semibold text-slate-800 ml-1">
+                      {formatMoney(
+                        Number(receivableForm.amount) * (fxMap[`${receivableForm.currency}_CNY`] || 1),
+                        'CNY'
+                      )}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {receivableForm.id && (
+                <div className="rounded-xl bg-amber-50 border border-amber-200/70 p-3 space-y-2">
+                  <div className="text-[11px] font-medium text-amber-900">快捷记录对方还款</div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={repayAmount}
+                      onChange={(e) => setRepayAmount(e.target.value)}
+                      placeholder="输入本次对方已还金额"
+                      className="flex-1 rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cur = Number(receivableForm.amount) || 0;
+                        const rep = Number(repayAmount);
+                        if (!Number.isFinite(rep) || rep <= 0) return;
+                        const next = Math.max(0, Number((cur - rep).toFixed(2)));
+                        setReceivableForm({ ...receivableForm, amount: String(next) });
+                        setRepayAmount('');
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-white border border-amber-300 hover:bg-amber-100 text-amber-800 text-[11px] font-medium cursor-pointer shrink-0"
+                    >
+                      扣减未还本金
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-slate-600 mb-1 font-medium">备注（借款日期 / 约定还款时间 / 利息等）</label>
+                <input
+                  value={receivableForm.note}
+                  onChange={(e) => setReceivableForm({ ...receivableForm, note: e.target.value })}
+                  placeholder="例如：2026-12 借出｜约定明年6月归还｜无息"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50 flex items-center justify-between gap-2">
+              {receivableForm.id ? (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={(e) => {
+                    if (window.confirm(`确认「${receivableForm.name}」已全部还清并结清归零吗？`)) {
+                      void handleSaveReceivable(e, 0);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-medium cursor-pointer"
+                >
+                  已全部还清
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setReceivableModalOpen(false)}
+                  className="px-3.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-4 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium cursor-pointer"
+                >
+                  {saving ? '保存中...' : '保存债权记录'}
+                </button>
+              </div>
             </div>
           </form>
         </div>

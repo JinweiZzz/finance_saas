@@ -186,4 +186,76 @@ describe('parseTextCommandsLocally', () => {
     expect(createUsdCash[0].updates?.currency).toBe('USD');
     expect(createUsdCash[0].updates?.shares).toBe(1200);
   });
+
+  it('supports recording, partial repayment, and settlement for personal receivables', () => {
+    const createLoan = parseTextCommandsLocally({
+      text: '我借给小明10000元',
+      holdings,
+      settings: DEMO_SETTINGS,
+      fxMap,
+      todayDate,
+    });
+    expect(createLoan).toHaveLength(1);
+    expect(createLoan[0].kind).toBe('create_holding');
+    expect(createLoan[0].updates?.name).toBe('借给小明');
+    expect(createLoan[0].updates?.shares).toBe(10000);
+    expect(createLoan[0].updates?.tags).toContain('receivable');
+
+    const withLoan = [
+      ...holdings,
+      {
+        id: 'loan-xm',
+        owner: 'me' as const,
+        platform: 'other' as const,
+        symbol: 'LOAN_ME_XM',
+        name: '借给小明',
+        market: 'FIXED' as const,
+        underlying_class: 'OTHER' as const,
+        currency: 'CNY' as const,
+        shares: 10000,
+        avg_cost: 1,
+        manual_price: 1,
+        tags: ['债权', 'receivable'],
+        is_active: true,
+        livePrice: 1,
+        prevClose: 1,
+        changePct: 0,
+        isEstimated: false,
+        quoteSource: 'receivable',
+        fxRateToCny: 1,
+        marketValueNative: 10000,
+        costBasisNative: 10000,
+        marketValueCny: 10000,
+        costBasisCny: 10000,
+        totalPnlCny: 0,
+        totalPnlPct: 0,
+        dailyPnlCny: 0,
+        weightPct: 1,
+      },
+    ];
+
+    const partialRepay = parseTextCommandsLocally({
+      text: '小明还了我3000元',
+      holdings: withLoan,
+      settings: DEMO_SETTINGS,
+      fxMap,
+      todayDate,
+    });
+    expect(partialRepay).toHaveLength(1);
+    expect(partialRepay[0].kind).toBe('update_holding');
+    expect(partialRepay[0].holdingId).toBe('loan-xm');
+    expect(partialRepay[0].updates?.shares).toBe(7000);
+
+    const settled = parseTextCommandsLocally({
+      text: '小明还清了',
+      holdings: withLoan,
+      settings: DEMO_SETTINGS,
+      fxMap,
+      todayDate,
+    });
+    expect(settled).toHaveLength(1);
+    expect(settled[0].kind).toBe('update_holding');
+    expect(settled[0].holdingId).toBe('loan-xm');
+    expect(settled[0].updates?.shares).toBe(0);
+  });
 });

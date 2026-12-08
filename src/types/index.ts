@@ -316,7 +316,7 @@ export const UNDERLYING_META: Record<UnderlyingClass, { label: string; color: st
   BOND_FIXED: { label: '债券 / 固收理财', color: '#10b981' },
   GOLD_COMMODITY: { label: '黄金 / 贵金属', color: '#f59e0b' },
   CASH: { label: '现金 / 货基', color: '#64748b' },
-  OTHER: { label: '其他资产', color: '#94a3b8' },
+  OTHER: { label: '其他 / 对外债权', color: '#f97316' },
 };
 
 export const BENCHMARK_META: Record<BenchmarkCode, { label: string; color: string }> = {

@@ -24,6 +24,7 @@ import {
   computeRealizedPnlCny,
   formatMoney,
   formatPct,
+  isReceivableHolding,
   pnlBadgeClass,
   pnlColorClass,
   resolvePresetStartDate,
@@ -200,6 +201,13 @@ export function OverviewTab({
         .reduce((sum, h) => sum + h.marketValueCny, 0),
     [holdings]
   );
+  const totalReceivableCny = useMemo(
+    () =>
+      holdings
+        .filter((h) => isReceivableHolding(h))
+        .reduce((sum, h) => sum + h.marketValueCny, 0),
+    [holdings]
+  );
 
   return (
     <div className="space-y-5">
@@ -218,7 +226,12 @@ export function OverviewTab({
             {formatMoney(summary.totalValueCny, 'CNY', { hide })}
           </div>
           <div className="mt-2 text-xs text-slate-400 flex items-center justify-between gap-2">
-            <span>含现金 {formatMoney(totalCashCny, 'CNY', { hide, compact: true })}</span>
+            <span>
+              含现金 {formatMoney(totalCashCny, 'CNY', { hide, compact: true })}
+              {totalReceivableCny > 0
+                ? ` · 债权 ${formatMoney(totalReceivableCny, 'CNY', { hide, compact: true })}`
+                : ''}
+            </span>
             <span>USD/CNY {usdCnyRate.toFixed(4)}</span>
           </div>
         </div>

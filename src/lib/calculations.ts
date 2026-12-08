@@ -29,6 +29,17 @@ export function buildFxMap(fxRates: FxRate[]): Record<string, number> {
   return map;
 }
 
+export function isReceivableHolding(
+  h: Pick<Holding, 'symbol' | 'tags'> | { symbol?: string; tags?: string[] }
+): boolean {
+  const sym = (h.symbol || '').trim().toUpperCase();
+  if (sym.startsWith('LOAN_') || sym.startsWith('DEBT_')) return true;
+  const tags = h.tags || [];
+  return tags.some((tag) =>
+    ['receivable', '债权', '借出', '借出款'].includes(String(tag).trim().toLowerCase())
+  );
+}
+
 export function getFxToCny(currency: CurrencyCode | string, fxMap: Record<string, number>): number {
   if (currency === 'CNY') return 1;
   return fxMap[`${currency}_CNY`] || 1;
@@ -62,7 +73,32 @@ export function enrichHoldings(
     let quoteSource = 'cost';
     let quoteUpdatedAt: string | undefined;
 
-    if (h.market === 'CASH' || h.market === 'FIXED' || h.market === 'PRIVATE_FUND') {
+    const isReceivable = isReceivableHolding(h);
+    const hasLiveOnlineQuote = Boolean(
+      quote &&
+        Number.isFinite(Number(quote.price)) &&
+        Number(quote.price) > 0 &&
+        !['manual', 'manual_nav', 'receivable'].includes((quote.source || '').toLowerCase())
+    );
+
+    if (isReceivable) {
+      livePrice = h.manual_price != null && Number(h.manual_price) > 0 ? Number(h.manual_price) : 1;
+      prevClose = livePrice;
+      quoteSource = 'receivable';
+      quoteUpdatedAt = h.updated_at;
+    } else if (h.market === 'FIXED' && hasLiveOnlineQuote && quote) {
+      livePrice = Number(quote.price);
+      prevClose = quote.prev_close != null && Number(quote.prev_close) > 0 ? Number(quote.prev_close) : livePrice;
+      changePct =
+        quote.change_pct != null && Number.isFinite(Number(quote.change_pct))
+          ? Number(quote.change_pct)
+          : prevClose > 0
+            ? ((livePrice - prevClose) / prevClose) * 100
+            : 0;
+      isEstimated = Boolean(quote.is_estimated);
+      quoteSource = quote.source || 'market';
+      quoteUpdatedAt = quote.updated_at || quote.quote_time;
+    } else if (h.market === 'CASH' || h.market === 'FIXED' || h.market === 'PRIVATE_FUND') {
       livePrice =
         h.manual_price != null && Number(h.manual_price) > 0
           ? Number(h.manual_price)

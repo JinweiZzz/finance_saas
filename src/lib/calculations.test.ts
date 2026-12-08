@@ -4,6 +4,7 @@ import {
   computeLiveUnitNav,
   computeRealizedPnlCny,
   enrichHoldings,
+  isReceivableHolding,
   resolvePresetStartDate,
   summarizePortfolio,
 } from './calculations';
@@ -218,6 +219,62 @@ describe('portfolio calculations', () => {
     expect(resolvePresetStartDate('ytd', '2026-12-06')).toBe('2026-01-01');
     expect(resolvePresetStartDate('7d', '2026-12-06')).toBe('2026-11-29');
     expect(resolvePresetStartDate('all', '2026-12-06')).toBeNull();
+  });
+
+  it('uses live online fund NAV for 6-digit FIXED bond fund and pins personal receivables at face value', () => {
+    const holdings = [
+      {
+        id: 'bond-1',
+        owner: 'me' as const,
+        platform: 'alipay' as const,
+        symbol: '004103',
+        name: '中信保诚稳悦债券C',
+        market: 'FIXED' as const,
+        underlying_class: 'BOND_FIXED' as const,
+        currency: 'CNY' as const,
+        shares: 10000,
+        avg_cost: 1.15,
+        manual_price: 1.15,
+        tags: [],
+        is_active: true,
+      },
+      {
+        id: 'loan-1',
+        owner: 'me' as const,
+        platform: 'other' as const,
+        symbol: 'LOAN_ME_ABC',
+        name: '借给小明',
+        market: 'FIXED' as const,
+        underlying_class: 'OTHER' as const,
+        currency: 'CNY' as const,
+        shares: 20000,
+        avg_cost: 1,
+        manual_price: 1,
+        tags: ['债权', 'receivable'],
+        is_active: true,
+      },
+    ];
+    const quotes = [
+      {
+        symbol: '004103',
+        market: 'FIXED',
+        price: 1.189,
+        prev_close: 1.1803,
+        change_pct: 0.74,
+        currency: 'CNY',
+        is_estimated: false,
+        source: 'eastmoney_fundmob',
+      },
+    ];
+    const enriched = enrichHoldings(holdings, quotes, [{ pair: 'CNY_CNY', rate: 1 }], 'all');
+    const bond = enriched.find((h) => h.id === 'bond-1')!;
+    const loan = enriched.find((h) => h.id === 'loan-1')!;
+    expect(bond.livePrice).toBeCloseTo(1.189, 4);
+    expect(bond.marketValueCny).toBeCloseTo(11890, 2);
+    expect(isReceivableHolding(bond)).toBe(false);
+    expect(isReceivableHolding(loan)).toBe(true);
+    expect(loan.livePrice).toBe(1);
+    expect(loan.marketValueCny).toBe(20000);
   });
 });
 

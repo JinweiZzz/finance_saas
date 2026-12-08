@@ -8,7 +8,7 @@ import {
   Trash2,
   Wand2,
 } from 'lucide-react';
-import { formatMoney, getFxToCny } from '../lib/calculations';
+import { formatMoney, getFxToCny, isReceivableHolding } from '../lib/calculations';
 import {
   parseRebalanceTextCommand,
   type ParsedActionKind,
@@ -88,10 +88,10 @@ export function TextRebalanceBar({
 
   const quickExamples = useMemo(() => {
     const examples: string[] = [];
-    const firstStockOrFund = allEnrichedHoldings.find((h) => h.market !== 'PRIVATE_FUND' && h.market !== 'CASH');
+    const firstStockOrFund = allEnrichedHoldings.find((h) => h.market !== 'PRIVATE_FUND' && h.market !== 'CASH' && !isReceivableHolding(h));
     const firstPrivate = allEnrichedHoldings.find((h) => h.market === 'PRIVATE_FUND');
     const secondHolding = allEnrichedHoldings.find(
-      (h) => h.id !== firstStockOrFund?.id && h.market !== 'PRIVATE_FUND' && h.market !== 'CASH'
+      (h) => h.id !== firstStockOrFund?.id && h.market !== 'PRIVATE_FUND' && h.market !== 'CASH' && !isReceivableHolding(h)
     );
 
     if (firstStockOrFund) {
@@ -215,7 +215,7 @@ export function TextRebalanceBar({
             avg_cost: Number(u.avg_cost) || 0,
             manual_price: u.manual_price ?? null,
             quote_symbol: symbol,
-            tags: [],
+            tags: u.tags || [],
             notes: u.notes || '',
             is_active: true,
           });

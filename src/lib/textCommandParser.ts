@@ -8,7 +8,7 @@ import type {
   UnderlyingClass,
 } from '../types';
 import { PLATFORM_META } from '../types';
-import { getFxToCny } from './calculations';
+import { getFxToCny, isReceivableHolding } from './calculations';
 import { inferAssetMeta } from './parsers';
 
 export type ParsedActionKind =
@@ -44,6 +44,7 @@ export interface ProposedTextAction {
     shares?: number;
     avg_cost?: number;
     manual_price?: number | null;
+    tags?: string[];
     notes?: string;
   };
   cashFlow?: {
@@ -330,6 +331,112 @@ export function parseTextCommandsLocally(params: {
     const hasCostUpdate = /(?:成本价?|均价)(?:更新|改|调|调整|变|设)?\s*(?:为|成|是|到)\s*[¥$HK]*\s*(\d+(?:\.\d+)?)/.exec(clause);
     const hasSharesSet = /(?:持仓|份额|股数|克数)(?:更新|改|调|调整|变|设)?\s*(?:为|成|是|到)\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(万|千|[wkWK])?/.exec(clause);
     const hasNoteUpdate = /(?:备注|笔记)(?:更新|改|调|调整|设|加上|添加|写上)?\s*(?:为|成|是)?\s*[:：]?\s*(.+)$/.exec(clause);
+
+    // -1. Dedicated Receivable / Loan-out commands:
+    // e.g. "我借给小明10000元" / "小明还了我3000元" / "小明还清了"
+    const lendMatch = /(?:借给|借出给|外借给|借了给)\s*([^\d,，。；;\s]{1,16})/.exec(clause);
+    const repayMatch = /([^\d,，。；;\s]{1,16}?)(?:还了我|还给?我|归还了?|还款|还了)\s*/.exec(clause);
+    const settledMatch = /([^\d,，。；;\s]{1,16}?)(?:还清了?|结清了?|全部还清)/.exec(clause);
+
+    if (settledMatch && !hasTradeVerb) {
+      const borrower = settledMatch[1].replace(/^(?:我的|男朋友|我俩|共同|对方)/, '').trim();
+      const matchedLoan = params.holdings.find(
+        (h) =>
+          isReceivableHolding(h) &&
+          (!owner || h.owner === owner) &&
+          (borrower ? h.name.includes(borrower) : true)
+      );
+      if (matchedLoan) {
+        actions.push({
+          id: makeId('local-loan-settled', idx),
+          selected: true,
+          kind: 'update_holding',
+          sourceEngine: 'local',
+          holdingId: matchedLoan.id,
+          updates: { shares: 0, avg_cost: 1, manual_price: 1 },
+          summary: `债权结清：${matchedLoan.name} 剩余未还 → 0 ${matchedLoan.currency}`,
+        });
+        return;
+      }
+    }
+
+    if (lendMatch && !hasTradeVerb) {
+      const amtInfo = extractAmountAndCurrency(clause);
+      if (amtInfo && amtInfo.amount > 0) {
+        const borrower = lendMatch[1].replace(/(?:人民币|美元|港币|块钱?|元|刀)$/, '').trim() || '他人';
+        const targetOwner: OwnerKey = owner || 'me';
+        const targetCurrency = detectCurrency(amtInfo.unit, 'CNY');
+        const existingLoan = params.holdings.find(
+          (h) =>
+            isReceivableHolding(h) &&
+            h.owner === targetOwner &&
+            h.currency === targetCurrency &&
+            h.name.includes(borrower)
+        );
+        if (existingLoan) {
+          const nextShares = Number((existingLoan.shares + amtInfo.amount).toFixed(2));
+          actions.push({
+            id: makeId('local-loan-add', idx),
+            selected: true,
+            kind: 'update_holding',
+            sourceEngine: 'local',
+            holdingId: existingLoan.id,
+            updates: { shares: nextShares, avg_cost: 1, manual_price: 1 },
+            summary: `追加借出 ${existingLoan.name} +${amtInfo.amount} → 未还 ${nextShares} ${targetCurrency}`,
+          });
+        } else {
+          const sym = `LOAN_${targetOwner.toUpperCase()}_${Date.now().toString(36).toUpperCase()}_${idx}`;
+          actions.push({
+            id: makeId('local-loan-create', idx),
+            selected: true,
+            kind: 'create_holding',
+            sourceEngine: 'local',
+            summary: `新增对外债权「借给${borrower}」：${amtInfo.amount} ${targetCurrency}`,
+            updates: {
+              symbol: sym,
+              name: `借给${borrower}`,
+              owner: targetOwner,
+              platform: 'other',
+              market: 'FIXED',
+              underlying_class: 'OTHER',
+              currency: targetCurrency,
+              shares: Number(amtInfo.amount.toFixed(2)),
+              avg_cost: 1,
+              manual_price: 1,
+              tags: ['债权', 'receivable'],
+              notes: `${txDate} ${clause}`,
+            },
+          });
+        }
+        return;
+      }
+    }
+
+    if (repayMatch && !hasTradeVerb) {
+      const amtInfo = extractAmountAndCurrency(clause);
+      if (amtInfo && amtInfo.amount > 0) {
+        const borrower = repayMatch[1].replace(/^(?:今天|昨天|我的|男朋友|对方)/, '').trim();
+        const matchedLoan = params.holdings.find(
+          (h) =>
+            isReceivableHolding(h) &&
+            (!owner || h.owner === owner) &&
+            (borrower ? h.name.includes(borrower) : true)
+        );
+        if (matchedLoan) {
+          const nextShares = Math.max(0, Number((matchedLoan.shares - amtInfo.amount).toFixed(2)));
+          actions.push({
+            id: makeId('local-loan-repay', idx),
+            selected: true,
+            kind: 'update_holding',
+            sourceEngine: 'local',
+            holdingId: matchedLoan.id,
+            updates: { shares: nextShares, avg_cost: 1, manual_price: 1 },
+            summary: `${matchedLoan.name} 收到还款 ${amtInfo.amount} → 剩余未还 ${nextShares} ${matchedLoan.currency}`,
+          });
+          return;
+        }
+      }
+    }
 
     // 0. Dedicated Cash Balance commands: e.g. "我的现金改成50000元" / "男朋友现金增加了3000元" / "我的现金减少2000元"
     const mentionsCash = /(现金|活期|余额宝|可用资金)/.test(clause);

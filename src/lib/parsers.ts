@@ -98,8 +98,9 @@ export function inferAssetMeta(
           : nm.includes('债') || nm.includes('固收') || nm.includes('理财')
             ? 'BOND_FIXED'
             : 'CN_EQUITY';
+    const isSixDigitFund = /^\d{6}$/.test(sym);
     return {
-      market: nm.includes('理财') ? 'FIXED' : 'CN_FUND',
+      market: nm.includes('理财') && !isSixDigitFund ? 'FIXED' : 'CN_FUND',
       underlying_class: underlying,
       currency: 'CNY',
     };
@@ -111,8 +112,24 @@ export function inferAssetMeta(
         ? 'US_EQUITY'
         : nm.includes('恒生') || nm.includes('港')
           ? 'HK_EQUITY'
-          : 'CN_EQUITY';
+          : nm.includes('债')
+            ? 'BOND_FIXED'
+            : 'CN_EQUITY';
     return { market: 'CN_ETF', underlying_class: underlying, currency: 'CNY' };
+  }
+
+  if (
+    /^\d{6}$/.test(sym) &&
+    (nm.includes('债') || nm.includes('基金') || nm.includes('混合') || nm.includes('联接') || nm.includes('QDII'))
+  ) {
+    const underlying: UnderlyingClass = nm.includes('债')
+      ? 'BOND_FIXED'
+      : nm.includes('纳斯达克') || nm.includes('标普') || nm.includes('美股') || nm.includes('纳指')
+        ? 'US_EQUITY'
+        : nm.includes('恒生') || nm.includes('港')
+          ? 'HK_EQUITY'
+          : 'CN_EQUITY';
+    return { market: 'CN_FUND', underlying_class: underlying, currency: 'CNY' };
   }
 
   return { market: 'CN_STOCK', underlying_class: 'CN_EQUITY', currency: 'CNY' };
