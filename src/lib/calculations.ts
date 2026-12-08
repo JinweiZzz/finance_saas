@@ -54,7 +54,7 @@ export function enrichHoldings(
   const fxMap = buildFxMap(fxRates);
   const quoteMap = new Map<string, MarketQuote>();
   for (const q of quotes) {
-    quoteMap.set(q.symbol.toUpperCase(), q);
+    quoteMap.set(q.symbol.trim().toUpperCase(), q);
   }
 
   const filtered = holdings.filter(
@@ -64,7 +64,9 @@ export function enrichHoldings(
   const prelim = filtered.map((h) => {
     const shares = Number(h.shares) || 0;
     const avgCost = Number(h.avg_cost) || 0;
-    const quote = quoteMap.get(h.symbol.toUpperCase());
+    const quote =
+      quoteMap.get(h.symbol.trim().toUpperCase()) ||
+      (h.quote_symbol ? quoteMap.get(h.quote_symbol.trim().toUpperCase()) : undefined);
 
     let livePrice = avgCost;
     let prevClose = avgCost;
@@ -86,7 +88,7 @@ export function enrichHoldings(
       prevClose = livePrice;
       quoteSource = 'receivable';
       quoteUpdatedAt = h.updated_at;
-    } else if (h.market === 'FIXED' && hasLiveOnlineQuote && quote) {
+    } else if (h.market !== 'CASH' && hasLiveOnlineQuote && quote) {
       livePrice = Number(quote.price);
       prevClose = quote.prev_close != null && Number(quote.prev_close) > 0 ? Number(quote.prev_close) : livePrice;
       changePct =

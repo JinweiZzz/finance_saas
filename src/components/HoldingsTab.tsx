@@ -791,13 +791,16 @@ export function HoldingsTab({
                       </div>
                     </td>
 
-                    <td className="py-3 px-3 text-right whitespace-nowrap">
+                    <td
+                      className="py-3 px-3 text-right whitespace-nowrap"
+                      title={`价格来源：${h.quoteSource}${h.quoteUpdatedAt ? ` ｜ 更新：${h.quoteUpdatedAt.slice(0, 16).replace('T', ' ')}` : ''}`}
+                    >
                       <div className="font-medium text-slate-900">
                         {h.currency === 'USD' ? '$' : h.currency === 'HKD' ? 'HK$' : '¥'}
                         {h.livePrice.toFixed(h.livePrice < 10 ? 4 : 2)}
                       </div>
                       <div className={`text-[11px] ${pnlColorClass(h.changePct, scheme)}`}>
-                        {h.market === 'PRIVATE_FUND' ? (
+                        {h.market === 'PRIVATE_FUND' && ['manual', 'manual_nav', 'cost'].includes(h.quoteSource) ? (
                           <button
                             type="button"
                             onClick={() => void handleQuickNavUpdate(h)}
@@ -810,6 +813,13 @@ export function HoldingsTab({
                           <>
                             {formatPct(h.changePct)}
                             {h.isEstimated && <span className="ml-1 text-amber-600">(估)</span>}
+                            {!isReceivableHolding(h) &&
+                              h.market !== 'CASH' &&
+                              (h.quoteSource === 'cost' || h.quoteSource === 'manual') && (
+                                <span className="ml-1 text-[10px] px-1 py-0.2 rounded bg-amber-100 text-amber-700">
+                                  {h.quoteSource === 'cost' ? '成本兜底' : '手动价'}
+                                </span>
+                              )}
                           </>
                         )}
                       </div>
