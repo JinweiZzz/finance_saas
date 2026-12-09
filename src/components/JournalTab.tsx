@@ -2,7 +2,11 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import DOMPurify from 'dompurify';
 import { marked } from 'marked';
 import {
+  Archive,
+  BarChart3,
   BookOpen,
+  ChevronDown,
+  ChevronUp,
   Edit3,
   MessageSquare,
   Pin,
@@ -13,20 +17,37 @@ import {
   Tag,
   Trash2,
 } from 'lucide-react';
+import {
+  buildProductReviewSummary,
+  formatMoney,
+  formatPct,
+  pnlColorClass,
+  type ProductReviewItem,
+} from '../lib/calculations';
 import type {
   AppSettings,
+  FxRate,
   Holding,
+  LocalPreferences,
+  MarketQuote,
   JournalNote,
   NoteCategory,
   NoteComment,
   OwnerKey,
+  ScopeKey,
+  Transaction,
 } from '../types';
-import { NOTE_CATEGORY_META } from '../types';
+import { NOTE_CATEGORY_META, PLATFORM_META } from '../types';
 
 interface JournalTabProps {
   notes: JournalNote[];
   comments: NoteComment[];
   holdings: Holding[];
+  quotes?: MarketQuote[];
+  fxRates?: FxRate[];
+  transactions?: Transaction[];
+  scope?: ScopeKey;
+  prefs?: Pick<LocalPreferences, 'colorScheme' | 'hideAmounts'>;
   settings: AppSettings;
   currentUserRole: 'me' | 'partner';
   currentUserEmail?: string;
@@ -78,6 +99,11 @@ export function JournalTab({
   notes,
   comments,
   holdings,
+  quotes = [],
+  fxRates = [],
+  transactions = [],
+  scope = 'all',
+  prefs = { colorScheme: 'cn', hideAmounts: false },
   settings,
   currentUserRole,
   currentUserEmail,
@@ -87,6 +113,12 @@ export function JournalTab({
   onDeleteNote,
   onAddComment,
 }: JournalTabProps) {
+  const [viewMode, setViewMode] = useState<'review' | 'notes'>(symbolFilter ? 'notes' : 'review');
+  const [reviewStatusFilter, setReviewStatusFilter] = useState<'all' | 'closed' | 'active' | 'win' | 'loss'>('all');
+  const [reviewSearch, setReviewSearch] = useState('');
+  const [reviewSort, setReviewSort] = useState<'pnl_desc' | 'pnl_asc' | 'ret_desc' | 'recent'>('pnl_desc');
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
+
   const [categoryFilter, setCategoryFilter] = useState<'all' | NoteCategory>('all');
   const [search, setSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(notes[0]?.id || null);
@@ -112,8 +144,95 @@ export function JournalTab({
     is_pinned: false,
   });
 
+  const hide = prefs.hideAmounts;
+  const scheme = prefs.colorScheme;
+
+  useEffect(() => {
+    if (symbolFilter) {
+      setViewMode('notes');
+    }
+  }, [symbolFilter]);
+
   const ownerLabel = (key: OwnerKey) =>
     key === 'me' ? settings.me_label : key === 'partner' ? settings.partner_label : settings.joint_label;
+
+  const reviewSummary = useMemo(
+    () =>
+      buildProductReviewSummary({
+        holdings,
+        quotes,
+        fxRates,
+        transactions,
+        scope,
+      }),
+    [holdings, quotes, fxRates, transactions, scope]
+  );
+
+  const filteredReviewItems = useMemo(() => {
+    const q = reviewSearch.trim().toLowerCase();
+    const list = reviewSummary.items.filter((item) => {
+      if (reviewStatusFilter === 'closed' && item.status !== 'closed') return false;
+      if (reviewStatusFilter === 'active' && item.status !== 'active') return false;
+      if (reviewStatusFilter === 'win' && item.totalPnlCny <= 0) return false;
+      if (reviewStatusFilter === 'loss' && item.totalPnlCny >= 0) return false;
+      if (q) {
+        const hay = `${item.name} ${item.symbol} ${PLATFORM_META[item.platform]?.label || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return [...list].sort((a, b) => {
+      if (reviewSort === 'pnl_desc') return b.totalPnlCny - a.totalPnlCny;
+      if (reviewSort === 'pnl_asc') return a.totalPnlCny - b.totalPnlCny;
+      if (reviewSort === 'ret_desc') return b.returnPct - a.returnPct;
+      return (b.lastTxDate || '').localeCompare(a.lastTxDate || '');
+    });
+  }, [reviewSummary.items, reviewStatusFilter, reviewSearch, reviewSort]);
+
+  function startReviewNoteForProduct(item: ProductReviewItem) {
+    const statusText = item.status === 'closed' ? '已清仓' : '在持中';
+    const pnlText = formatMoney(item.totalPnlCny, 'CNY', { signed: true });
+    const retText = formatPct(item.returnPct);
+    const txLines = item.transactions
+      .slice(0, 8)
+      .map(
+        (tx) =>
+          `- ${tx.tx_date} | ${tx.tx_type === 'buy' ? '买入' : tx.tx_type === 'sell' ? '卖出' : tx.tx_type === 'dividend' ? '分红' : '校对'} | 数量 ${tx.shares} @ ${tx.price}${tx.thesis ? `（${tx.thesis}）` : ''}`
+      )
+      .join('\n');
+
+    setDraft({
+      id: '',
+      title: `${item.name} (${item.symbol}) ${statusText}复盘`,
+      category: 'review',
+      author: currentUserRole,
+      related_symbol: item.symbol,
+      related_name: item.name,
+      action_type: item.status === 'closed' ? 'sell' : 'hold',
+      thesis: '',
+      catalyst: '',
+      exit_rule: '',
+      review_outcome: `${statusText} · 总盈亏 ${pnlText}（收益率 ${retText}）`,
+      content: [
+        `## ${item.name} (${item.symbol}) 投资复盘`,
+        `- 当前状态：${statusText}${item.lastTxDate ? `（最近操作 ${item.lastTxDate}）` : ''}`,
+        `- 累计投入本金：${formatMoney(item.investedCostCny, 'CNY')}`,
+        `- 已落袋盈亏：${formatMoney(item.realizedPnlCny, 'CNY', { signed: true })} · 当前浮盈：${formatMoney(item.unrealizedPnlCny, 'CNY', { signed: true })}`,
+        `- 总盈亏与收益率：${pnlText}（${retText}）`,
+        '',
+        '## 操作流水回顾',
+        txLines || '- 暂无逐笔流水',
+        '',
+        '## 复盘结论（做对了什么 / 下次如何改进）',
+        '- ',
+      ].join('\n'),
+      tags: item.status === 'closed' ? '已清仓, 复盘' : '复盘',
+      is_pinned: false,
+    });
+    setPreviewMode(false);
+    setEditing(true);
+    setViewMode('notes');
+  }
 
   const filteredNotes = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -249,6 +368,290 @@ export function JournalTab({
   }
 
   return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex rounded-xl bg-white border border-slate-200/80 p-1 shadow-xs text-xs">
+          <button
+            type="button"
+            onClick={() => setViewMode('review')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-medium transition cursor-pointer ${
+              viewMode === 'review' ? 'bg-slate-900 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <BarChart3 className="w-3.5 h-3.5" />
+            <span>历史投资复盘 (含已清仓 {reviewSummary.stats.closedCount})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('notes')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-medium transition cursor-pointer ${
+              viewMode === 'notes' ? 'bg-slate-900 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>心得与学习笔记 ({notes.length})</span>
+          </button>
+        </div>
+        <div className="text-[11px] text-slate-500">
+          全周期覆盖所有在持与已清仓标的（剔除纯现金与对外债权），真实反映选品胜率与盈亏贡献
+        </div>
+      </div>
+
+      {viewMode === 'review' ? (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+            <div className="rounded-2xl bg-white border border-slate-200/80 p-4 shadow-xs">
+              <div className="text-xs text-slate-500">全周期总盈亏 (在持 + 已清仓)</div>
+              <div className={`mt-1.5 text-xl font-bold ${pnlColorClass(reviewSummary.stats.totalPnlCny, scheme)}`}>
+                {formatMoney(reviewSummary.stats.totalPnlCny, 'CNY', { signed: true, hide })}
+              </div>
+              <div className="mt-1 text-[11px] text-slate-400">
+                综合收益率 <span className={`font-semibold ${pnlColorClass(reviewSummary.stats.overallReturnPct, scheme)}`}>{formatPct(reviewSummary.stats.overallReturnPct)}</span>
+                {' · '}投入 {formatMoney(reviewSummary.stats.totalInvestedCostCny, 'CNY', { hide, compact: true })}
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-white border border-slate-200/80 p-4 shadow-xs">
+              <div className="text-xs text-slate-500 flex items-center justify-between">
+                <span>已清仓产品落袋收益</span>
+                <span className="px-2 py-0.5 rounded-full bg-violet-50 text-violet-700 text-[10px] font-medium">
+                  {reviewSummary.stats.closedCount} 只已清仓
+                </span>
+              </div>
+              <div className={`mt-1.5 text-xl font-bold ${pnlColorClass(reviewSummary.stats.closedRealizedPnlCny, scheme)}`}>
+                {formatMoney(reviewSummary.stats.closedRealizedPnlCny, 'CNY', { signed: true, hide })}
+              </div>
+              <div className="mt-1 text-[11px] text-slate-400">
+                含在持分红/部分减仓总落袋 {formatMoney(reviewSummary.stats.totalRealizedPnlCny, 'CNY', { signed: true, hide, compact: true })}
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-white border border-slate-200/80 p-4 shadow-xs">
+              <div className="text-xs text-slate-500">投资标的胜率 (含已清仓)</div>
+              <div className="mt-1.5 text-xl font-bold text-slate-900">
+                {reviewSummary.stats.winRatePct.toFixed(1)}%
+              </div>
+              <div className="mt-1 text-[11px] text-slate-400">
+                盈 {reviewSummary.stats.winCount} / 亏 {reviewSummary.stats.lossCount}
+                {reviewSummary.stats.closedCount > 0 && (
+                  <> · 已清仓胜率 {reviewSummary.stats.closedWinRatePct.toFixed(0)}% ({reviewSummary.stats.closedWinCount}/{reviewSummary.stats.closedCount})</>
+                )}
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-white border border-slate-200/80 p-4 shadow-xs">
+              <div className="text-xs text-slate-500">复盘标的分布</div>
+              <div className="mt-1.5 text-xl font-bold text-slate-900">
+                {reviewSummary.stats.totalProducts} 只
+              </div>
+              <div className="mt-1 text-[11px] text-slate-400">
+                在持中 {reviewSummary.stats.activeCount} 只 · 已清仓归档 {reviewSummary.stats.closedCount} 只
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-2xl bg-white border border-slate-200/80 p-4 shadow-xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                {(
+                  [
+                    { key: 'all', label: `全部 (${reviewSummary.items.length})` },
+                    { key: 'closed', label: `已清仓 (${reviewSummary.closedItems.length})` },
+                    { key: 'active', label: `在持中 (${reviewSummary.activeItems.length})` },
+                    { key: 'win', label: `盈利 (${reviewSummary.stats.winCount})` },
+                    { key: 'loss', label: `亏损 (${reviewSummary.stats.lossCount})` },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => setReviewStatusFilter(item.key)}
+                    className={`px-2.5 py-1 rounded-lg font-medium transition cursor-pointer ${
+                      reviewStatusFilter === item.key
+                        ? item.key === 'closed'
+                          ? 'bg-violet-600 text-white'
+                          : 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={reviewSearch}
+                    onChange={(e) => setReviewSearch(e.target.value)}
+                    placeholder="搜索标的/代码/平台..."
+                    className="pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 text-xs w-48 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+                  />
+                </div>
+                <select
+                  value={reviewSort}
+                  onChange={(e) => setReviewSort(e.target.value as 'pnl_desc' | 'pnl_asc' | 'ret_desc' | 'recent')}
+                  className="rounded-xl border border-slate-200 px-2.5 py-1.5 bg-white text-xs text-slate-700"
+                >
+                  <option value="pnl_desc">按总盈亏从高到低</option>
+                  <option value="pnl_asc">按亏损最大优先</option>
+                  <option value="ret_desc">按单品收益率从高到低</option>
+                  <option value="recent">按最近交易日期</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 text-slate-500 border-y border-slate-200/80">
+                  <tr>
+                    <th colSpan={7} className="p-0 font-medium">
+                      <div className="grid grid-cols-12 items-center px-3 py-2.5">
+                        <div className="col-span-4 text-left">标的 / 状态</div>
+                        <div className="col-span-1 text-right">累计投入</div>
+                        <div className="col-span-1 text-right">当前市值</div>
+                        <div className="col-span-2 text-right">已落袋盈亏</div>
+                        <div className="col-span-1 text-right">当前浮盈</div>
+                        <div className="col-span-2 text-right pr-2">总盈亏 / 收益率</div>
+                        <div className="col-span-1 text-right">操作</div>
+                      </div>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredReviewItems.map((item) => {
+                    const pMeta = PLATFORM_META[item.platform] || PLATFORM_META.other;
+                    const isExpanded = expandedKey === item.key;
+                    const relatedNotesCount = notes.filter(
+                      (n) => (n.related_symbol || '').toUpperCase() === item.symbol.toUpperCase()
+                    ).length;
+                    return (
+                      <tr key={item.key} className="group">
+                        <td colSpan={7} className="p-0">
+                          <div className="grid grid-cols-12 items-center hover:bg-slate-50/70 transition px-3 py-2.5">
+                            <div className="col-span-4 pr-2">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-semibold text-slate-900">{item.name}</span>
+                                <span className="font-mono text-[11px] text-slate-400">{item.symbol}</span>
+                                {item.status === 'closed' ? (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 text-[10px] font-medium">
+                                    <Archive className="w-2.5 h-2.5" />
+                                    已清仓
+                                  </span>
+                                ) : (
+                                  <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 text-[10px] font-medium">
+                                    在持中
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400">
+                                <span className="px-1.5 py-0.5 rounded text-white text-[10px]" style={{ backgroundColor: pMeta.color }}>
+                                  {pMeta.short}
+                                </span>
+                                <span>{ownerLabel(item.owner)}</span>
+                                {item.lastTxDate && <span>· 最近操作 {item.lastTxDate}</span>}
+                                {relatedNotesCount > 0 && <span className="text-sky-600">· {relatedNotesCount} 篇笔记</span>}
+                              </div>
+                            </div>
+
+                            <div className="col-span-1 text-right text-slate-700">
+                              {formatMoney(item.investedCostCny, 'CNY', { hide, compact: true })}
+                            </div>
+                            <div className="col-span-1 text-right text-slate-600">
+                              {item.status === 'closed' ? '¥0 (已清)' : formatMoney(item.currentValueCny, 'CNY', { hide, compact: true })}
+                            </div>
+                            <div className={`col-span-2 text-right font-medium ${Math.abs(item.realizedPnlCny) > 0.01 ? pnlColorClass(item.realizedPnlCny, scheme) : 'text-slate-400'}`}>
+                              {Math.abs(item.realizedPnlCny) > 0.01
+                                ? formatMoney(item.realizedPnlCny, 'CNY', { signed: true, hide })
+                                : '—'}
+                            </div>
+                            <div className={`col-span-1 text-right ${item.status === 'active' ? pnlColorClass(item.unrealizedPnlCny, scheme) : 'text-slate-400'}`}>
+                              {item.status === 'active'
+                                ? formatMoney(item.unrealizedPnlCny, 'CNY', { signed: true, hide, compact: true })
+                                : '—'}
+                            </div>
+                            <div className="col-span-2 text-right pr-2">
+                              <div className={`font-semibold ${pnlColorClass(item.totalPnlCny, scheme)}`}>
+                                {formatMoney(item.totalPnlCny, 'CNY', { signed: true, hide })}
+                              </div>
+                              <div className={`text-[11px] ${pnlColorClass(item.returnPct, scheme)}`}>
+                                {formatPct(item.returnPct)}
+                              </div>
+                            </div>
+                            <div className="col-span-1 flex items-center justify-end gap-1">
+                              <button
+                                type="button"
+                                onClick={() => startReviewNoteForProduct(item)}
+                                title="带真实数据写复盘笔记"
+                                className="px-2 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-700 text-[11px] font-medium cursor-pointer"
+                              >
+                                写复盘
+                              </button>
+                              {item.txCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedKey(isExpanded ? null : item.key)}
+                                  title="展开交易流水"
+                                  className="p-1 rounded-lg hover:bg-slate-200/70 text-slate-500 cursor-pointer"
+                                >
+                                  {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {isExpanded && item.transactions.length > 0 && (
+                            <div className="bg-slate-50/80 border-t border-slate-100 px-4 py-2.5 space-y-1.5">
+                              <div className="text-[11px] font-medium text-slate-600">
+                                交易流水明细 ({item.transactions.length} 笔)
+                              </div>
+                              {item.transactions.map((tx) => (
+                                <div key={tx.id} className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 py-1 border-b border-slate-100 last:border-b-0">
+                                  <div className="flex items-center gap-2">
+                                    <span className="font-mono text-slate-500">{tx.tx_date}</span>
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded font-medium ${
+                                        tx.tx_type === 'sell'
+                                          ? 'bg-violet-50 text-violet-700'
+                                          : tx.tx_type === 'buy'
+                                          ? 'bg-sky-50 text-sky-700'
+                                          : 'bg-emerald-50 text-emerald-700'
+                                      }`}
+                                    >
+                                      {tx.tx_type === 'sell' ? '卖出' : tx.tx_type === 'buy' ? '买入' : tx.tx_type === 'dividend' ? '分红' : '校对'}
+                                    </span>
+                                    <span>
+                                      数量 {tx.shares} @ {tx.price} {tx.currency}
+                                    </span>
+                                    {tx.thesis && <span className="text-slate-400">· {tx.thesis}</span>}
+                                  </div>
+                                  {Math.abs(Number(tx.realized_pnl_cny) || 0) > 0.01 && (
+                                    <span className={`font-medium ${pnlColorClass(Number(tx.realized_pnl_cny), scheme)}`}>
+                                      落袋 {formatMoney(Number(tx.realized_pnl_cny), 'CNY', { signed: true, hide })}
+                                    </span>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {filteredReviewItems.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="py-10 text-center text-slate-400">
+                        当前筛选条件下暂无复盘标的
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      ) : (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
       {/* Left Note List */}
       <div className="lg:col-span-4 rounded-2xl bg-white border border-slate-200/80 flex flex-col overflow-hidden shadow-xs max-h-[calc(100vh-11rem)]">
@@ -445,7 +848,9 @@ export function JournalTab({
                 />
                 <datalist id="holding-symbols">
                   {holdings.map((h) => (
-                    <option key={h.id} value={h.symbol}>{h.name}</option>
+                    <option key={h.id} value={h.symbol}>
+                      {h.name}{h.is_active ? '' : ' [已清仓]'}
+                    </option>
                   ))}
                 </datalist>
 
@@ -661,6 +1066,8 @@ export function JournalTab({
           </div>
         )}
       </div>
+    </div>
+      )}
     </div>
   );
 }

@@ -40,6 +40,19 @@ export function isReceivableHolding(
   );
 }
 
+export function isInvestmentHolding(
+  h: Pick<Holding, 'symbol' | 'tags' | 'market' | 'underlying_class'> | {
+    symbol?: string;
+    tags?: string[];
+    market?: string;
+    underlying_class?: string;
+  }
+): boolean {
+  if (isReceivableHolding(h)) return false;
+  if (h.market === 'CASH' || h.underlying_class === 'CASH') return false;
+  return true;
+}
+
 export function getFxToCny(currency: CurrencyCode | string, fxMap: Record<string, number>): number {
   if (currency === 'CNY') return 1;
   return fxMap[`${currency}_CNY`] || 1;
@@ -171,27 +184,118 @@ export function enrichHoldings(
 export interface PortfolioSummary {
   totalValueCny: number;
   totalCostCny: number;
+  investedValueCny: number;
+  investedCostCny: number;
+  cashValueCny: number;
+  receivableValueCny: number;
   totalPnlCny: number;
   totalPnlPct: number;
   dailyPnlCny: number;
   dailyPnlPct: number;
+  soldTodayDailyPnlCny: number;
+  soldTodayPrevCloseCny: number;
   byUnderlying: { key: UnderlyingClass; label: string; valueCny: number; weightPct: number; color: string }[];
-  byPlatform: { key: PlatformKey; label: string; valueCny: number; pnlCny: number; weightPct: number; color: string }[];
+  byPlatform: {
+    key: PlatformKey;
+    label: string;
+    valueCny: number;
+    pnlCny: number;
+    unrealizedPnlCny: number;
+    realizedPnlCny: number;
+    weightPct: number;
+    color: string;
+  }[];
   byCurrency: { currency: CurrencyCode; valueCny: number; weightPct: number }[];
   byOwner: { owner: 'me' | 'partner' | 'joint'; valueCny: number; pnlCny: number; weightPct: number }[];
 }
 
-export function summarizePortfolio(enriched: EnrichedHolding[]): PortfolioSummary {
+export function summarizePortfolio(
+  enriched: EnrichedHolding[],
+  transactions: Transaction[] = [],
+  fxRates: FxRate[] = [],
+  scope: ScopeKey = 'all',
+  quotes: MarketQuote[] = [],
+  todayDate?: string,
+  allRawHoldings: Holding[] = []
+): PortfolioSummary {
+  const fxMap = buildFxMap(fxRates);
+  const effectiveToday =
+    todayDate || new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+
   const totalValueCny = enriched.reduce((sum, h) => sum + h.marketValueCny, 0);
   const totalCostCny = enriched.reduce((sum, h) => sum + h.costBasisCny, 0);
   const totalPnlCny = totalValueCny - totalCostCny;
-  const totalPnlPct = totalCostCny > 0 ? (totalPnlCny / totalCostCny) * 100 : 0;
-  const dailyPnlCny = enriched.reduce((sum, h) => sum + h.dailyPnlCny, 0);
-  const prevTotalValueCny = totalValueCny - dailyPnlCny;
-  const dailyPnlPct = prevTotalValueCny > 0 ? (dailyPnlCny / prevTotalValueCny) * 100 : 0;
+
+  let investedValueCny = 0;
+  let investedCostCny = 0;
+  let cashValueCny = 0;
+  let receivableValueCny = 0;
+  let activeInvestedDailyPnlCny = 0;
+
+  for (const h of enriched) {
+    if (isReceivableHolding(h)) {
+      receivableValueCny += h.marketValueCny;
+    } else if (h.market === 'CASH' || h.underlying_class === 'CASH') {
+      cashValueCny += h.marketValueCny;
+    } else {
+      investedValueCny += h.marketValueCny;
+      investedCostCny += h.costBasisCny;
+      activeInvestedDailyPnlCny += h.dailyPnlCny;
+    }
+  }
+
+  // Include same-day sell/liquidation intraday PnL vs yesterday's close (prev_close)
+  const quoteBySymbol = new Map<string, MarketQuote>();
+  for (const q of quotes) {
+    quoteBySymbol.set(q.symbol.trim().toUpperCase(), q);
+  }
+  const holdingById = new Map<string, Holding>();
+  const holdingBySym = new Map<string, Holding>();
+  for (const h of allRawHoldings) {
+    holdingById.set(h.id, h);
+    holdingBySym.set(`${h.owner}::${h.platform}::${h.symbol.trim().toUpperCase()}`, h);
+  }
+
+  let soldTodayDailyPnlCny = 0;
+  let soldTodayPrevCloseCny = 0;
+  for (const tx of transactions) {
+    if (scope !== 'all' && tx.owner !== scope) continue;
+    if (tx.tx_type !== 'sell' || tx.tx_date !== effectiveToday) continue;
+    const matchedH =
+      (tx.holding_id ? holdingById.get(tx.holding_id) : undefined) ||
+      holdingBySym.get(`${tx.owner}::${tx.platform}::${tx.symbol.trim().toUpperCase()}`);
+    if (matchedH && !isInvestmentHolding(matchedH)) continue;
+
+    const soldShares = Math.max(0, Number(tx.shares) || 0);
+    const sellPrice = Number(tx.price) || 0;
+    if (soldShares <= 0 || sellPrice <= 0) continue;
+
+    const symUpper = tx.symbol.trim().toUpperCase();
+    const qSymUpper = (matchedH?.quote_symbol || symUpper).trim().toUpperCase();
+    const quote = quoteBySymbol.get(symUpper) || quoteBySymbol.get(qSymUpper);
+    let prevClose =
+      quote && quote.prev_close != null && Number(quote.prev_close) > 0
+        ? Number(quote.prev_close)
+        : quote && quote.price != null && Number(quote.price) > 0
+          ? Number(quote.price)
+          : matchedH && Number(matchedH.avg_cost) > 0
+            ? Number(matchedH.avg_cost)
+            : sellPrice;
+
+    const txFx = getFxToCny(tx.currency, fxMap);
+    const fee = Math.max(0, Number(tx.fee) || 0);
+    soldTodayDailyPnlCny += ((sellPrice - prevClose) * soldShares - fee) * txFx;
+    soldTodayPrevCloseCny += soldShares * prevClose * txFx;
+  }
+
+  const dailyPnlCny = activeInvestedDailyPnlCny + soldTodayDailyPnlCny;
+  const prevInvestedValueCny = (investedValueCny - activeInvestedDailyPnlCny) + soldTodayPrevCloseCny;
+  const dailyPnlPct = prevInvestedValueCny > 0 ? (dailyPnlCny / prevInvestedValueCny) * 100 : 0;
+  const costDenominator = investedCostCny > 0 ? investedCostCny : totalCostCny;
+  const totalPnlPct = costDenominator > 0 ? (totalPnlCny / costDenominator) * 100 : 0;
 
   const underlyingAcc = new Map<UnderlyingClass, number>();
-  const platformAcc = new Map<PlatformKey, { value: number; pnl: number }>();
+  const platformAcc = new Map<PlatformKey, { value: number; unrealized: number; realized: number }>();
   const currencyAcc = new Map<CurrencyCode, number>();
   const ownerAcc = new Map<'me' | 'partner' | 'joint', { value: number; pnl: number }>();
 
@@ -199,13 +303,32 @@ export function summarizePortfolio(enriched: EnrichedHolding[]): PortfolioSummar
     underlyingAcc.set(h.underlying_class, (underlyingAcc.get(h.underlying_class) || 0) + h.marketValueCny);
 
     const pKey = (PLATFORM_META[h.platform] ? h.platform : 'other') as PlatformKey;
-    const pCur = platformAcc.get(pKey) || { value: 0, pnl: 0 };
-    platformAcc.set(pKey, { value: pCur.value + h.marketValueCny, pnl: pCur.pnl + h.totalPnlCny });
+    const pCur = platformAcc.get(pKey) || { value: 0, unrealized: 0, realized: 0 };
+    platformAcc.set(pKey, {
+      value: pCur.value + h.marketValueCny,
+      unrealized: pCur.unrealized + h.totalPnlCny,
+      realized: pCur.realized,
+    });
 
     currencyAcc.set(h.currency, (currencyAcc.get(h.currency) || 0) + h.marketValueCny);
 
     const oCur = ownerAcc.get(h.owner) || { value: 0, pnl: 0 };
     ownerAcc.set(h.owner, { value: oCur.value + h.marketValueCny, pnl: oCur.pnl + h.totalPnlCny });
+  }
+
+  for (const tx of transactions) {
+    if (scope !== 'all' && tx.owner !== scope) continue;
+    const realized = resolveTransactionRealizedPnlCny(tx, fxMap);
+    if (Math.abs(realized) < 1e-6) continue;
+    const pKey = (PLATFORM_META[tx.platform] ? tx.platform : 'other') as PlatformKey;
+    const pCur = platformAcc.get(pKey) || { value: 0, unrealized: 0, realized: 0 };
+    platformAcc.set(pKey, {
+      value: pCur.value,
+      unrealized: pCur.unrealized,
+      realized: pCur.realized + realized,
+    });
+    const oCur = ownerAcc.get(tx.owner) || { value: 0, pnl: 0 };
+    ownerAcc.set(tx.owner, { value: oCur.value, pnl: oCur.pnl + realized });
   }
 
   const byUnderlying = Array.from(underlyingAcc.entries())
@@ -223,11 +346,13 @@ export function summarizePortfolio(enriched: EnrichedHolding[]): PortfolioSummar
       key,
       label: PLATFORM_META[key]?.short || key,
       valueCny: stats.value,
-      pnlCny: stats.pnl,
+      pnlCny: stats.unrealized + stats.realized,
+      unrealizedPnlCny: stats.unrealized,
+      realizedPnlCny: stats.realized,
       weightPct: totalValueCny > 0 ? (stats.value / totalValueCny) * 100 : 0,
       color: PLATFORM_META[key]?.color || '#64748b',
     }))
-    .sort((a, b) => b.valueCny - a.valueCny);
+    .sort((a, b) => b.valueCny - a.valueCny || Math.abs(b.pnlCny) - Math.abs(a.pnlCny));
 
   const byCurrency = Array.from(currencyAcc.entries())
     .map(([currency, valueCny]) => ({
@@ -249,10 +374,16 @@ export function summarizePortfolio(enriched: EnrichedHolding[]): PortfolioSummar
   return {
     totalValueCny,
     totalCostCny,
+    investedValueCny,
+    investedCostCny,
+    cashValueCny,
+    receivableValueCny,
     totalPnlCny,
     totalPnlPct,
     dailyPnlCny,
     dailyPnlPct,
+    soldTodayDailyPnlCny,
+    soldTodayPrevCloseCny,
     byUnderlying,
     byPlatform,
     byCurrency,
@@ -316,13 +447,35 @@ export function resolvePresetStartDate(preset: TimeframePreset, referenceDateIso
   }
 }
 
+export function resolveTransactionRealizedPnlCny(
+  tx: Transaction,
+  fxMap: Record<string, number>
+): number {
+  const stored = Number(tx.realized_pnl_cny);
+  if (Number.isFinite(stored) && Math.abs(stored) > 1e-6) {
+    return stored;
+  }
+  if (tx.tx_type === 'dividend') {
+    const shares = Number(tx.shares) || 0;
+    const price = Number(tx.price) || 0;
+    const fee = Number(tx.fee) || 0;
+    const nativeAmt = shares * price - fee;
+    if (nativeAmt > 0) {
+      return Number((nativeAmt * getFxToCny(tx.currency, fxMap)).toFixed(2));
+    }
+  }
+  return 0;
+}
+
 export function computeRealizedPnlCny(
   transactions: Transaction[],
-  scope: ScopeKey = 'all'
+  scope: ScopeKey = 'all',
+  fxRates: FxRate[] = []
 ): number {
+  const fxMap = buildFxMap(fxRates);
   return transactions.reduce((sum, tx) => {
     if (scope !== 'all' && tx.owner !== scope) return sum;
-    return sum + (Number(tx.realized_pnl_cny) || 0);
+    return sum + resolveTransactionRealizedPnlCny(tx, fxMap);
   }, 0);
 }
 
@@ -352,6 +505,31 @@ function resolveSnapshotTotalPnl(s: PortfolioSnapshot): number {
     (Number(s.total_cost_cny) || 0) +
     (Number(s.realized_pnl_cny) || 0)
   );
+}
+
+function resolveSnapshotInvestedMetrics(s: PortfolioSnapshot): { value: number; cost: number } {
+  const totalVal = Number(s.total_value_cny) || 0;
+  const totalCost = Number(s.total_cost_cny) || 0;
+  const bd = s.breakdown;
+  if (bd?.invested_value_cny != null && Number.isFinite(Number(bd.invested_value_cny)) && Number(bd.invested_value_cny) > 0) {
+    const invVal = Number(bd.invested_value_cny);
+    const invCost =
+      bd.invested_cost_cny != null && Number.isFinite(Number(bd.invested_cost_cny)) && Number(bd.invested_cost_cny) > 0
+        ? Number(bd.invested_cost_cny)
+        : Math.max(0, totalCost - (totalVal - invVal));
+    return { value: invVal, cost: invCost };
+  }
+  const byU = bd?.by_underlying;
+  if (byU) {
+    const nonInv = (Number(byU.CASH) || 0) + (Number(byU.OTHER) || 0);
+    if (nonInv > 0 && totalVal - nonInv > 1e-6) {
+      return {
+        value: totalVal - nonInv,
+        cost: Math.max(0, totalCost - nonInv),
+      };
+    }
+  }
+  return { value: totalVal, cost: totalCost };
 }
 
 /**
@@ -437,6 +615,8 @@ export function computeLiveUnitNav(params: {
   todayDate: string;
   totalValueCny: number;
   totalCostCny: number;
+  investedValueCny?: number;
+  investedCostCny?: number;
   realizedPnlCny?: number;
 }): number {
   const earlier = params.snapshots
@@ -449,23 +629,34 @@ export function computeLiveUnitNav(params: {
     .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date));
 
   const realized = Number(params.realizedPnlCny) || 0;
+  const liveVal =
+    params.investedValueCny != null && params.investedValueCny > 0
+      ? params.investedValueCny
+      : params.totalValueCny;
+  const liveCost =
+    params.investedCostCny != null && params.investedCostCny > 0
+      ? params.investedCostCny
+      : params.totalCostCny;
   const liveTotalPnl = params.totalValueCny - params.totalCostCny + realized;
 
   if (earlier.length > 0) {
-    const rawSeries: Omit<NormalizedSnapshotPoint, 'unitNav'>[] = earlier.map((s) => ({
-      date: s.snapshot_date,
-      value: Number(s.total_value_cny) || 0,
-      cost: Number(s.total_cost_cny) || 0,
-      totalPnl: resolveSnapshotTotalPnl(s),
-      dailyPnl: Number(s.daily_pnl_cny) || 0,
-      rawUnitNav: resolveSnapshotUnitNav(s),
-    }));
+    const rawSeries: Omit<NormalizedSnapshotPoint, 'unitNav'>[] = earlier.map((s) => {
+      const inv = resolveSnapshotInvestedMetrics(s);
+      return {
+        date: s.snapshot_date,
+        value: inv.value,
+        cost: inv.cost,
+        totalPnl: resolveSnapshotTotalPnl(s),
+        dailyPnl: Number(s.daily_pnl_cny) || 0,
+        rawUnitNav: resolveSnapshotUnitNav(s),
+      };
+    });
 
-    if (params.totalValueCny > 0) {
+    if (liveVal > 0) {
       rawSeries.push({
         date: params.todayDate,
-        value: params.totalValueCny,
-        cost: params.totalCostCny,
+        value: liveVal,
+        cost: liveCost,
         totalPnl: liveTotalPnl,
         dailyPnl: 0,
         rawUnitNav: 1,
@@ -476,8 +667,8 @@ export function computeLiveUnitNav(params: {
     return chained[chained.length - 1]?.unitNav ?? 1;
   }
 
-  if (params.totalCostCny > 0) {
-    return Math.max(0.01, (params.totalValueCny + realized) / params.totalCostCny);
+  if (liveCost > 0) {
+    return Math.max(0.01, (liveCost + liveTotalPnl) / liveCost);
   }
   return 1;
 }
@@ -531,6 +722,8 @@ export function buildComparisonSeries(params: {
     returnPct: number;
     unitNav?: number;
     totalCostCny?: number;
+    investedValueCny?: number;
+    investedCostCny?: number;
     realizedPnlCny?: number;
     dailyPnlCny?: number;
     dailyPnlPct?: number;
@@ -538,24 +731,35 @@ export function buildComparisonSeries(params: {
 }): ComparisonStats {
   const rawScoped: Omit<NormalizedSnapshotPoint, 'unitNav'>[] = params.snapshots
     .filter((s) => s.scope === params.scope)
-    .map((s) => ({
-      date: s.snapshot_date,
-      value: Number(s.total_value_cny) || 0,
-      cost: Number(s.total_cost_cny) || 0,
-      totalPnl: resolveSnapshotTotalPnl(s),
-      dailyPnl: Number(s.daily_pnl_cny) || 0,
-      rawUnitNav: resolveSnapshotUnitNav(s),
-    }))
+    .map((s) => {
+      const inv = resolveSnapshotInvestedMetrics(s);
+      return {
+        date: s.snapshot_date,
+        value: inv.value,
+        cost: inv.cost,
+        totalPnl: resolveSnapshotTotalPnl(s),
+        dailyPnl: Number(s.daily_pnl_cny) || 0,
+        rawUnitNav: resolveSnapshotUnitNav(s),
+      };
+    })
     .sort((a, b) => a.date.localeCompare(b.date));
 
   if (params.liveToday && params.liveToday.totalValueCny > 0) {
     const realized = Number(params.liveToday.realizedPnlCny) || 0;
-    const cost = Number(params.liveToday.totalCostCny) || 0;
+    const totalCost = Number(params.liveToday.totalCostCny) || 0;
+    const invVal =
+      params.liveToday.investedValueCny != null && params.liveToday.investedValueCny > 0
+        ? params.liveToday.investedValueCny
+        : params.liveToday.totalValueCny;
+    const invCost =
+      params.liveToday.investedCostCny != null && params.liveToday.investedCostCny > 0
+        ? params.liveToday.investedCostCny
+        : totalCost;
     const liveEntry: Omit<NormalizedSnapshotPoint, 'unitNav'> = {
       date: params.liveToday.date,
-      value: Math.round(params.liveToday.totalValueCny * 100) / 100,
-      cost,
-      totalPnl: Math.round((params.liveToday.totalValueCny - cost + realized) * 100) / 100,
+      value: Math.round(invVal * 100) / 100,
+      cost: Math.round(invCost * 100) / 100,
+      totalPnl: Math.round((params.liveToday.totalValueCny - totalCost + realized) * 100) / 100,
       dailyPnl: Number(params.liveToday.dailyPnlCny) || 0,
       rawUnitNav:
         params.liveToday.unitNav != null && params.liveToday.unitNav > 0
@@ -594,8 +798,25 @@ export function buildComparisonSeries(params: {
     list.push({ date: row.trade_date, close });
     benchSorted.set(row.benchmark_code, list);
   }
-  for (const list of benchSorted.values()) {
+  for (const [code, list] of benchSorted.entries()) {
     list.sort((a, b) => a.date.localeCompare(b.date));
+    const cleaned: { date: string; close: number }[] = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const item = list[i];
+      if (cleaned.length > 0 && cleaned[cleaned.length - 1].date === item.date) {
+        cleaned[cleaned.length - 1] = item;
+        continue;
+      }
+      if (cleaned.length > 0) {
+        const prevClose = cleaned[cleaned.length - 1].close;
+        const ratio = item.close / prevClose;
+        if (ratio < 0.5 || ratio > 2.0) {
+          continue;
+        }
+      }
+      cleaned.push(item);
+    }
+    benchSorted.set(code, cleaned);
   }
 
   function lookupPriceOnOrBefore(
@@ -843,4 +1064,320 @@ export function pnlBadgeClass(value: number, scheme: 'cn' | 'us' = 'cn'): string
     return isUp ? 'bg-rose-50 text-rose-700' : 'bg-emerald-50 text-emerald-700';
   }
   return isUp ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700';
+}
+
+
+export interface ProductReviewItem {
+  key: string;
+  holdingId: string | null;
+  owner: 'me' | 'partner' | 'joint';
+  platform: PlatformKey;
+  symbol: string;
+  name: string;
+  market: Holding['market'];
+  underlyingClass: UnderlyingClass;
+  currency: CurrencyCode;
+  status: 'active' | 'closed';
+  isReceivable: boolean;
+  shares: number;
+  avgCost: number;
+  livePrice: number;
+  currentValueCny: number;
+  currentCostCny: number;
+  soldShares: number;
+  avgSellPrice: number;
+  investedCostCny: number;
+  unrealizedPnlCny: number;
+  realizedPnlCny: number;
+  dividendCny: number;
+  totalPnlCny: number;
+  returnPct: number;
+  txCount: number;
+  sellCount: number;
+  firstTxDate: string | null;
+  lastTxDate: string | null;
+  transactions: Transaction[];
+}
+
+export interface ProductReviewSummary {
+  items: ProductReviewItem[];
+  activeItems: ProductReviewItem[];
+  closedItems: ProductReviewItem[];
+  stats: {
+    totalProducts: number;
+    activeCount: number;
+    closedCount: number;
+    winCount: number;
+    lossCount: number;
+    winRatePct: number;
+    closedWinCount: number;
+    closedLossCount: number;
+    closedWinRatePct: number;
+    totalUnrealizedPnlCny: number;
+    totalRealizedPnlCny: number;
+    closedRealizedPnlCny: number;
+    totalPnlCny: number;
+    totalInvestedCostCny: number;
+    overallReturnPct: number;
+  };
+}
+
+/**
+ * Builds a complete product-level review ledger including BOTH active and liquidated/closed
+ * products so cleared holdings (e.g. NVDS) always participate in historical return review,
+ * win-rate statistics, and transaction attribution.
+ */
+export function buildProductReviewSummary(params: {
+  holdings: Holding[];
+  quotes: MarketQuote[];
+  fxRates: FxRate[];
+  transactions: Transaction[];
+  scope: ScopeKey;
+  includeCashAndReceivable?: boolean;
+}): ProductReviewSummary {
+  const fxMap = buildFxMap(params.fxRates);
+  const activeEnriched = enrichHoldings(params.holdings, params.quotes, params.fxRates, params.scope);
+  const enrichedById = new Map<string, EnrichedHolding>();
+  for (const eh of activeEnriched) {
+    enrichedById.set(eh.id, eh);
+  }
+
+  const scopedHoldings = params.holdings.filter(
+    (h) => params.scope === 'all' || h.owner === params.scope
+  );
+  const scopedTxs = params.transactions.filter(
+    (tx) => params.scope === 'all' || tx.owner === params.scope
+  );
+
+  const txByHoldingId = new Map<string, Transaction[]>();
+  const txByKey = new Map<string, Transaction[]>();
+  for (const tx of scopedTxs) {
+    if (tx.holding_id) {
+      const list = txByHoldingId.get(tx.holding_id) || [];
+      list.push(tx);
+      txByHoldingId.set(tx.holding_id, list);
+    }
+    const symKey = `${tx.owner}::${tx.platform}::${tx.symbol.trim().toUpperCase()}`;
+    const list2 = txByKey.get(symKey) || [];
+    list2.push(tx);
+    txByKey.set(symKey, list2);
+  }
+
+  const matchedTxIds = new Set<string>();
+  const items: ProductReviewItem[] = [];
+
+  for (const h of scopedHoldings) {
+    const receivable = isReceivableHolding(h);
+    if (!params.includeCashAndReceivable && !isInvestmentHolding(h)) {
+      continue;
+    }
+
+    const symKey = `${h.owner}::${h.platform}::${h.symbol.trim().toUpperCase()}`;
+    const linked = [
+      ...(txByHoldingId.get(h.id) || []),
+      ...(txByKey.get(symKey) || []),
+    ].filter((tx, idx, arr) => arr.findIndex((other) => other.id === tx.id) === idx);
+    linked.sort((a, b) => b.tx_date.localeCompare(a.tx_date));
+    for (const tx of linked) matchedTxIds.add(tx.id);
+
+    const eh = enrichedById.get(h.id);
+    const isActive = Boolean(h.is_active && Number(h.shares) > 0 && eh);
+    const fx = getFxToCny(h.currency, fxMap);
+
+    let realizedPnlCny = 0;
+    let dividendCny = 0;
+    let soldShares = 0;
+    let soldProceedsNative = 0;
+    let soldProceedsCny = 0;
+    let soldRealizedCny = 0;
+    let sellCount = 0;
+
+    for (const tx of linked) {
+      const rPnl = resolveTransactionRealizedPnlCny(tx, fxMap);
+      realizedPnlCny += rPnl;
+      if (tx.tx_type === 'dividend') {
+        dividendCny += rPnl;
+      } else if (tx.tx_type === 'sell') {
+        sellCount += 1;
+        const sh = Math.max(0, Number(tx.shares) || 0);
+        const pr = Math.max(0, Number(tx.price) || 0);
+        const fee = Math.max(0, Number(tx.fee) || 0);
+        const txFx = getFxToCny(tx.currency || h.currency, fxMap);
+        soldShares += sh;
+        soldProceedsNative += sh * pr;
+        soldProceedsCny += (sh * pr - fee) * txFx;
+        soldRealizedCny += rPnl;
+      }
+    }
+
+    // Skip inactive holdings that have zero transactions and zero shares/PnL (e.g., emptied cash buckets)
+    if (!isActive && linked.length === 0 && Math.abs(realizedPnlCny) < 1e-6) {
+      continue;
+    }
+
+    const avgCost = Number(h.avg_cost) || 0;
+    const avgSellPrice = soldShares > 0 ? soldProceedsNative / soldShares : Number(h.manual_price) || 0;
+    const inferredSoldCostCny =
+      soldShares > 0 && avgCost > 0
+        ? soldShares * avgCost * fx
+        : Math.max(0, soldProceedsCny - soldRealizedCny);
+
+    const currentValueCny = isActive && eh ? eh.marketValueCny : 0;
+    const currentCostCny = isActive && eh ? eh.costBasisCny : 0;
+    const unrealizedPnlCny = isActive && eh ? eh.totalPnlCny : 0;
+    const totalPnlCny = unrealizedPnlCny + realizedPnlCny;
+    const investedCostCny = currentCostCny + inferredSoldCostCny;
+    const returnPct = investedCostCny > 0 ? (totalPnlCny / investedCostCny) * 100 : 0;
+
+    const dates = linked.map((tx) => tx.tx_date).filter(Boolean).sort();
+    items.push({
+      key: `${h.id}`,
+      holdingId: h.id,
+      owner: h.owner,
+      platform: (PLATFORM_META[h.platform] ? h.platform : 'other') as PlatformKey,
+      symbol: h.symbol,
+      name: h.name,
+      market: h.market,
+      underlyingClass: h.underlying_class,
+      currency: h.currency,
+      status: isActive ? 'active' : 'closed',
+      isReceivable: receivable,
+      shares: isActive && eh ? eh.shares : 0,
+      avgCost,
+      livePrice: isActive && eh ? eh.livePrice : avgSellPrice,
+      currentValueCny,
+      currentCostCny,
+      soldShares,
+      avgSellPrice,
+      investedCostCny,
+      unrealizedPnlCny,
+      realizedPnlCny,
+      dividendCny,
+      totalPnlCny,
+      returnPct,
+      txCount: linked.length,
+      sellCount,
+      firstTxDate: dates[0] || null,
+      lastTxDate: dates[dates.length - 1] || null,
+      transactions: linked,
+    });
+  }
+
+  // Also include orphan transactions whose holding row was deleted in the past
+  const orphanGroups = new Map<string, Transaction[]>();
+  for (const tx of scopedTxs) {
+    if (matchedTxIds.has(tx.id)) continue;
+    const key = `${tx.owner}::${tx.platform}::${tx.symbol.trim().toUpperCase()}`;
+    const list = orphanGroups.get(key) || [];
+    list.push(tx);
+    orphanGroups.set(key, list);
+  }
+
+  for (const [key, txs] of orphanGroups.entries()) {
+    txs.sort((a, b) => b.tx_date.localeCompare(a.tx_date));
+    const sample = txs[0];
+    let realizedPnlCny = 0;
+    let dividendCny = 0;
+    let soldShares = 0;
+    let soldProceedsNative = 0;
+    let soldProceedsCny = 0;
+    let soldRealizedCny = 0;
+    let sellCount = 0;
+
+    for (const tx of txs) {
+      const rPnl = resolveTransactionRealizedPnlCny(tx, fxMap);
+      realizedPnlCny += rPnl;
+      if (tx.tx_type === 'dividend') dividendCny += rPnl;
+      if (tx.tx_type === 'sell') {
+        sellCount += 1;
+        const sh = Math.max(0, Number(tx.shares) || 0);
+        const pr = Math.max(0, Number(tx.price) || 0);
+        const fee = Math.max(0, Number(tx.fee) || 0);
+        const txFx = getFxToCny(tx.currency, fxMap);
+        soldShares += sh;
+        soldProceedsNative += sh * pr;
+        soldProceedsCny += (sh * pr - fee) * txFx;
+        soldRealizedCny += rPnl;
+      }
+    }
+    const investedCostCny = Math.max(0, soldProceedsCny - soldRealizedCny);
+    const returnPct = investedCostCny > 0 ? (realizedPnlCny / investedCostCny) * 100 : 0;
+    const dates = txs.map((tx) => tx.tx_date).filter(Boolean).sort();
+
+    items.push({
+      key: `orphan::${key}`,
+      holdingId: null,
+      owner: sample.owner,
+      platform: (PLATFORM_META[sample.platform] ? sample.platform : 'other') as PlatformKey,
+      symbol: sample.symbol,
+      name: sample.name,
+      market: 'CN_STOCK',
+      underlyingClass: 'OTHER',
+      currency: sample.currency,
+      status: 'closed',
+      isReceivable: false,
+      shares: 0,
+      avgCost: soldShares > 0 && investedCostCny > 0 ? investedCostCny / getFxToCny(sample.currency, fxMap) / soldShares : 0,
+      livePrice: soldShares > 0 ? soldProceedsNative / soldShares : 0,
+      currentValueCny: 0,
+      currentCostCny: 0,
+      soldShares,
+      avgSellPrice: soldShares > 0 ? soldProceedsNative / soldShares : 0,
+      investedCostCny,
+      unrealizedPnlCny: 0,
+      realizedPnlCny,
+      dividendCny,
+      totalPnlCny: realizedPnlCny,
+      returnPct,
+      txCount: txs.length,
+      sellCount,
+      firstTxDate: dates[0] || null,
+      lastTxDate: dates[dates.length - 1] || null,
+      transactions: txs,
+    });
+  }
+
+  items.sort((a, b) => Math.abs(b.totalPnlCny) - Math.abs(a.totalPnlCny));
+  const activeItems = items.filter((item) => item.status === 'active');
+  const closedItems = items.filter((item) => item.status === 'closed');
+
+  const evaluated = items.filter((item) => Math.abs(item.totalPnlCny) >= 0.01);
+  const winCount = evaluated.filter((item) => item.totalPnlCny > 0).length;
+  const lossCount = evaluated.filter((item) => item.totalPnlCny < 0).length;
+  const winRatePct = evaluated.length > 0 ? (winCount / evaluated.length) * 100 : 0;
+
+  const closedEvaluated = closedItems.filter((item) => Math.abs(item.totalPnlCny) >= 0.01);
+  const closedWinCount = closedEvaluated.filter((item) => item.totalPnlCny > 0).length;
+  const closedLossCount = closedEvaluated.filter((item) => item.totalPnlCny < 0).length;
+  const closedWinRatePct = closedEvaluated.length > 0 ? (closedWinCount / closedEvaluated.length) * 100 : 0;
+
+  const totalUnrealizedPnlCny = items.reduce((sum, item) => sum + item.unrealizedPnlCny, 0);
+  const totalRealizedPnlCny = items.reduce((sum, item) => sum + item.realizedPnlCny, 0);
+  const closedRealizedPnlCny = closedItems.reduce((sum, item) => sum + item.realizedPnlCny, 0);
+  const totalPnlCny = totalUnrealizedPnlCny + totalRealizedPnlCny;
+  const totalInvestedCostCny = items.reduce((sum, item) => sum + item.investedCostCny, 0);
+  const overallReturnPct = totalInvestedCostCny > 0 ? (totalPnlCny / totalInvestedCostCny) * 100 : 0;
+
+  return {
+    items,
+    activeItems,
+    closedItems,
+    stats: {
+      totalProducts: items.length,
+      activeCount: activeItems.length,
+      closedCount: closedItems.length,
+      winCount,
+      lossCount,
+      winRatePct,
+      closedWinCount,
+      closedLossCount,
+      closedWinRatePct,
+      totalUnrealizedPnlCny,
+      totalRealizedPnlCny,
+      closedRealizedPnlCny,
+      totalPnlCny,
+      totalInvestedCostCny,
+      overallReturnPct,
+    },
+  };
 }

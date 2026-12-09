@@ -20,6 +20,7 @@ import {
 import { ArrowDownRight, ArrowUpRight, Calendar, Layers, RefreshCw, SlidersHorizontal, TrendingUp, Wallet } from 'lucide-react';
 import {
   buildComparisonSeries,
+  buildProductReviewSummary,
   computeLiveUnitNav,
   computeRealizedPnlCny,
   formatMoney,
@@ -36,6 +37,9 @@ import type {
   BenchmarkCode,
   BenchmarkPoint,
   CashFlow,
+  FxRate,
+  Holding,
+  MarketQuote,
   EnrichedHolding,
   LocalPreferences,
   PortfolioSnapshot,
@@ -49,6 +53,9 @@ interface OverviewTabProps {
   holdings: EnrichedHolding[];
   snapshots: PortfolioSnapshot[];
   benchmarks: BenchmarkPoint[];
+  allRawHoldings?: Holding[];
+  quotes?: MarketQuote[];
+  fxRates?: FxRate[];
   transactions: Transaction[];
   cashFlows: CashFlow[];
   scope: ScopeKey;
@@ -78,6 +85,9 @@ export function OverviewTab({
   holdings,
   snapshots,
   benchmarks,
+  allRawHoldings = [],
+  quotes = [],
+  fxRates = [],
   transactions,
   cashFlows,
   scope,
@@ -128,11 +138,49 @@ export function OverviewTab({
   }, [preset, customStart, customEnd, todayStr]);
 
   const realizedPnlCny = useMemo(
-    () => computeRealizedPnlCny(transactions, scope),
-    [transactions, scope]
+    () => computeRealizedPnlCny(transactions, scope, fxRates),
+    [transactions, scope, fxRates]
+  );
+
+  const closedHoldingCount = useMemo(() => {
+    const activeIds = new Set(holdings.map((h) => h.id));
+    const scopedClosed = allRawHoldings.filter(
+      (h) => !h.is_active && (scope === 'all' || h.owner === scope) && !activeIds.has(h.id)
+    );
+    const closedWithActivity = scopedClosed.filter((h) =>
+      transactions.some(
+        (tx) =>
+          (tx.holding_id && tx.holding_id === h.id) ||
+          (tx.symbol.toUpperCase() === h.symbol.toUpperCase() && tx.owner === h.owner && tx.platform === h.platform)
+      )
+    );
+    return closedWithActivity.length;
+  }, [allRawHoldings, holdings, transactions, scope]);
+
+  const investmentReview = useMemo(
+    () =>
+      buildProductReviewSummary({
+        holdings: allRawHoldings,
+        quotes,
+        fxRates,
+        transactions,
+        scope,
+      }),
+    [allRawHoldings, quotes, fxRates, transactions, scope]
   );
 
   const cumulativeTotalPnlCny = summary.totalPnlCny + realizedPnlCny;
+  const investedCostBaseCny = useMemo(() => {
+    if (investmentReview.stats.totalInvestedCostCny > 0) {
+      return investmentReview.stats.totalInvestedCostCny;
+    }
+    if (summary.investedCostCny > 0) return summary.investedCostCny;
+    return summary.totalCostCny;
+  }, [investmentReview.stats.totalInvestedCostCny, summary.investedCostCny, summary.totalCostCny]);
+
+  const cumulativeReturnPct = useMemo(() => {
+    return investedCostBaseCny > 0 ? (cumulativeTotalPnlCny / investedCostBaseCny) * 100 : 0;
+  }, [investedCostBaseCny, cumulativeTotalPnlCny]);
 
   const liveUnitNav = useMemo(
     () =>
@@ -143,9 +191,21 @@ export function OverviewTab({
         todayDate: todayStr,
         totalValueCny: summary.totalValueCny,
         totalCostCny: summary.totalCostCny,
+        investedValueCny: summary.investedValueCny,
+        investedCostCny: summary.investedCostCny,
         realizedPnlCny,
       }),
-    [snapshots, cashFlows, scope, todayStr, summary.totalValueCny, summary.totalCostCny, realizedPnlCny]
+    [
+      snapshots,
+      cashFlows,
+      scope,
+      todayStr,
+      summary.totalValueCny,
+      summary.totalCostCny,
+      summary.investedValueCny,
+      summary.investedCostCny,
+      realizedPnlCny,
+    ]
   );
 
   const continuousReturnPct = (liveUnitNav - 1) * 100;
@@ -166,6 +226,8 @@ export function OverviewTab({
           returnPct: continuousReturnPct,
           unitNav: liveUnitNav,
           totalCostCny: summary.totalCostCny,
+          investedValueCny: summary.investedValueCny,
+          investedCostCny: summary.investedCostCny,
           realizedPnlCny,
           dailyPnlCny: summary.dailyPnlCny,
           dailyPnlPct: summary.dailyPnlPct,
@@ -181,6 +243,8 @@ export function OverviewTab({
       todayStr,
       summary.totalValueCny,
       summary.totalCostCny,
+      summary.investedValueCny,
+      summary.investedCostCny,
       summary.dailyPnlCny,
       summary.dailyPnlPct,
       continuousReturnPct,
@@ -242,33 +306,39 @@ export function OverviewTab({
         <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-xs">
           <div className="flex items-center justify-between text-xs text-slate-500">
             <span>今日预估盈亏</span>
-            <span className={`px-2 py-0.5 rounded-full font-medium ${pnlBadgeClass(summary.dailyPnlCny, scheme)}`}>
+            <span
+              title="按投资资产昨收市值计算（不含现金与对外债权），含当日卖出/清仓较昨收盈亏"
+              className={`px-2 py-0.5 rounded-full font-medium ${pnlBadgeClass(summary.dailyPnlCny, scheme)}`}
+            >
               {formatPct(summary.dailyPnlPct)}
             </span>
           </div>
           <div className={`mt-2.5 text-2xl font-bold tracking-tight ${pnlColorClass(summary.dailyPnlCny, scheme)}`}>
             {formatMoney(summary.dailyPnlCny, 'CNY', { signed: true, hide })}
           </div>
-          <div className="mt-2 text-xs text-slate-400">
-            含 A股/美股/港股/沪金与场外基金估值
+          <div className="mt-2 text-xs text-slate-400 truncate">
+            {Math.abs(summary.soldTodayDailyPnlCny) > 0.01
+              ? `含今日卖出/清仓较昨收 ${formatMoney(summary.soldTodayDailyPnlCny, 'CNY', { signed: true, hide })} · 分母不含现金债权`
+              : `按投资额 ${formatMoney(summary.investedValueCny, 'CNY', { hide, compact: true })} 计算（不含现金债权）`}
           </div>
         </div>
 
         <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-xs">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>累计总收益 (含落袋)</span>
+            <span>累计总收益 (含已清仓)</span>
             <span
-              title="按基金净值法连续复利计算，调仓/出入金不断层"
-              className={`px-2 py-0.5 rounded-full font-medium ${pnlBadgeClass(continuousReturnPct, scheme)}`}
+              title="累计总收益（持仓浮盈 + 已清仓与分红落袋）÷ 累计投资本金（不含现金与对外债权）"
+              className={`px-2 py-0.5 rounded-full font-medium ${pnlBadgeClass(cumulativeTotalPnlCny, scheme)}`}
             >
-              {formatPct(continuousReturnPct)}
+              {formatPct(cumulativeReturnPct)}
             </span>
           </div>
           <div className={`mt-2.5 text-2xl font-bold tracking-tight ${pnlColorClass(cumulativeTotalPnlCny, scheme)}`}>
             {formatMoney(cumulativeTotalPnlCny, 'CNY', { signed: true, hide })}
           </div>
           <div className="mt-2 text-xs text-slate-400 truncate">
-            持仓浮盈 {formatMoney(summary.totalPnlCny, 'CNY', { signed: true, hide, compact: true })} · 已落袋{' '}
+            浮盈 {formatMoney(summary.totalPnlCny, 'CNY', { signed: true, hide, compact: true })} · 落袋
+            {closedHoldingCount > 0 ? `(含${closedHoldingCount}清仓)` : ''}{' '}
             {formatMoney(realizedPnlCny, 'CNY', { signed: true, hide, compact: true })}
           </div>
         </div>
@@ -716,8 +786,18 @@ export function OverviewTab({
                     </div>
                     <div className="flex items-center gap-3">
                       <span className="text-slate-900 font-medium">{formatMoney(p.valueCny, 'CNY', { hide })}</span>
-                      <span className={`w-20 text-right font-medium ${pnlColorClass(p.pnlCny, scheme)}`}>
+                      <span
+                        title={
+                          Math.abs(p.realizedPnlCny) > 0.01
+                            ? `浮盈 ${formatMoney(p.unrealizedPnlCny, 'CNY', { signed: true, hide })} + 已落袋 ${formatMoney(p.realizedPnlCny, 'CNY', { signed: true, hide })}`
+                            : undefined
+                        }
+                        className={`w-24 text-right font-medium ${pnlColorClass(p.pnlCny, scheme)}`}
+                      >
                         {formatMoney(p.pnlCny, 'CNY', { signed: true, hide, compact: true })}
+                        {Math.abs(p.realizedPnlCny) > 0.01 && (
+                          <span className="ml-1 text-[10px] text-slate-400 font-normal">含落袋</span>
+                        )}
                       </span>
                     </div>
                   </div>

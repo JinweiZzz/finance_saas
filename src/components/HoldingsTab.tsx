@@ -1,5 +1,6 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import {
+  Archive,
   ArrowDownCircle,
   ArrowLeftRight,
   ArrowUpCircle,
@@ -17,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  buildProductReviewSummary,
   formatMoney,
   formatPct,
   isReceivableHolding,
@@ -27,12 +29,15 @@ import type {
   CashFlow,
   CurrencyCode,
   EnrichedHolding,
+  FxRate,
   Holding,
+  MarketQuote,
   LocalPreferences,
   MarketType,
   OwnerKey,
   PlatformKey,
   ScopeKey,
+  Transaction,
   UnderlyingClass,
 } from '../types';
 import { MARKET_META, PLATFORM_META, PLATFORM_ORDER, UNDERLYING_META } from '../types';
@@ -45,6 +50,9 @@ interface HoldingsTabProps {
   holdings: EnrichedHolding[];
   allEnrichedHoldings: EnrichedHolding[];
   allRawHoldings: Holding[];
+  quotes?: MarketQuote[];
+  fxRates?: FxRate[];
+  transactions?: Transaction[];
   cashFlows: CashFlow[];
   fxMap: Record<string, number>;
   settings: AppSettings;
@@ -55,6 +63,22 @@ interface HoldingsTabProps {
     holding: EnrichedHolding,
     tx: { tx_type: 'buy' | 'sell' | 'dividend' | 'adjust'; tx_date: string; shares: number; price: number; fee: number; thesis: string }
   ) => Promise<void>;
+  onRecordClosedHolding?: (payload: {
+    owner: OwnerKey;
+    platform: PlatformKey;
+    symbol: string;
+    name: string;
+    market: MarketType;
+    underlying_class: UnderlyingClass;
+    currency: CurrencyCode;
+    shares: number;
+    avg_cost: number;
+    sell_price: number;
+    fee: number;
+    close_date: string;
+    realized_pnl_cny: number;
+    thesis: string;
+  }) => Promise<void>;
   onAddCashFlow: (cf: Omit<CashFlow, 'id' | 'created_at'>) => Promise<void>;
   onDeleteCashFlow: (id: string) => Promise<void>;
   onOpenManualUpdate: (tab?: 'cloud' | 'prices' | 'snapshot') => void;
@@ -83,6 +107,9 @@ export function HoldingsTab({
   holdings,
   allEnrichedHoldings,
   allRawHoldings,
+  quotes = [],
+  fxRates = [],
+  transactions = [],
   cashFlows,
   fxMap,
   settings,
@@ -90,12 +117,30 @@ export function HoldingsTab({
   onSaveHolding,
   onDeleteHolding,
   onRecordTx,
+  onRecordClosedHolding,
   onAddCashFlow,
   onDeleteCashFlow,
   onOpenManualUpdate,
   onOpenSymbolNotes,
 }: HoldingsTabProps) {
-  const [platformFilter, setPlatformFilter] = useState<'all' | 'cash' | 'receivable' | PlatformKey>('all');
+  const [platformFilter, setPlatformFilter] = useState<'all' | 'cash' | 'receivable' | 'closed' | PlatformKey>('all');
+  const [closedModalOpen, setClosedModalOpen] = useState(false);
+  const [closedForm, setClosedForm] = useState({
+    owner: 'me' as OwnerKey,
+    platform: 'schwab' as PlatformKey,
+    symbol: '',
+    name: '',
+    market: 'US_STOCK' as MarketType,
+    underlying_class: 'US_EQUITY' as UnderlyingClass,
+    currency: 'USD' as CurrencyCode,
+    shares: '',
+    avg_cost: '',
+    sell_price: '',
+    fee: '0',
+    close_date: new Date().toISOString().slice(0, 10),
+    realized_pnl_override: '',
+    thesis: '',
+  });
   const [search, setSearch] = useState('');
   const [showImport, setShowImport] = useState(false);
 
@@ -153,7 +198,32 @@ export function HoldingsTab({
   const ownerLabel = (owner: OwnerKey) =>
     owner === 'me' ? settings.me_label : owner === 'partner' ? settings.partner_label : settings.joint_label;
 
+  const reviewSummary = useMemo(
+    () =>
+      buildProductReviewSummary({
+        holdings: allRawHoldings,
+        quotes,
+        fxRates,
+        transactions,
+        scope,
+      }),
+    [allRawHoldings, quotes, fxRates, transactions, scope]
+  );
+
+  const closedProducts = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return reviewSummary.closedItems.filter((item) => {
+      if (!q) return true;
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.symbol.toLowerCase().includes(q) ||
+        (PLATFORM_META[item.platform]?.label || '').toLowerCase().includes(q)
+      );
+    });
+  }, [reviewSummary.closedItems, search]);
+
   const filtered = useMemo(() => {
+    if (platformFilter === 'closed') return [];
     const q = search.trim().toLowerCase();
     return holdings.filter((h) => {
       if (platformFilter === 'cash') {
@@ -441,6 +511,42 @@ export function HoldingsTab({
         notes: existing?.notes || '',
         is_active: true,
       });
+    }
+  }
+
+  async function handleSubmitClosedHolding(e: FormEvent) {
+    e.preventDefault();
+    if (!onRecordClosedHolding || !closedForm.symbol.trim() || !closedForm.name.trim()) return;
+    const shares = Math.max(0, Number(closedForm.shares) || 0);
+    const avgCost = Math.max(0, Number(closedForm.avg_cost) || 0);
+    const sellPrice = Math.max(0, Number(closedForm.sell_price) || 0);
+    const fee = Math.max(0, Number(closedForm.fee) || 0);
+    const fx = closedForm.currency === 'CNY' ? 1 : fxMap[`${closedForm.currency}_CNY`] || (closedForm.currency === 'USD' ? 7.25 : 0.93);
+    const computedPnlCny = ((sellPrice - avgCost) * shares - fee) * fx;
+    const overrideStr = closedForm.realized_pnl_override.trim();
+    const realizedPnlCny = overrideStr !== '' && Number.isFinite(Number(overrideStr)) ? Number(overrideStr) : computedPnlCny;
+
+    setSaving(true);
+    try {
+      await onRecordClosedHolding({
+        owner: closedForm.owner,
+        platform: closedForm.platform,
+        symbol: closedForm.symbol.trim().toUpperCase(),
+        name: closedForm.name.trim(),
+        market: closedForm.market,
+        underlying_class: closedForm.underlying_class,
+        currency: closedForm.currency,
+        shares,
+        avg_cost: avgCost,
+        sell_price: sellPrice,
+        fee,
+        close_date: closedForm.close_date,
+        realized_pnl_cny: Number(realizedPnlCny.toFixed(2)),
+        thesis: closedForm.thesis.trim(),
+      });
+      setClosedModalOpen(false);
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -745,9 +851,21 @@ export function HoldingsTab({
           >
             债权/借出
           </button>
+          <button
+            type="button"
+            onClick={() => setPlatformFilter('closed')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
+              platformFilter === 'closed'
+                ? 'bg-violet-600 text-white'
+                : 'bg-violet-50 text-violet-700 hover:bg-violet-100'
+            }`}
+          >
+            已清仓 ({reviewSummary.closedItems.length})
+          </button>
         </div>
       </div>
 
+      {platformFilter !== 'closed' && (
       <div className="rounded-2xl bg-white border border-slate-200/80 overflow-hidden shadow-xs">
         <div className="overflow-x-auto">
           <table className="w-full text-xs">
@@ -899,11 +1017,35 @@ export function HoldingsTab({
                         >
                           <Edit3 className="w-3.5 h-3.5" />
                         </button>
+                        {h.market !== 'CASH' && !isReceivableHolding(h) && (
+                          <button
+                            type="button"
+                            title="一键清仓归档（保留历史收益与复盘记录）"
+                            onClick={() => {
+                              setTxHolding(h);
+                              setTxForm({
+                                tx_type: 'sell',
+                                tx_date: new Date().toISOString().slice(0, 10),
+                                shares: String(h.shares),
+                                price: String(h.livePrice),
+                                fee: '0',
+                                thesis: '清仓归档',
+                              });
+                            }}
+                            className="p-1.5 rounded-lg hover:bg-violet-50 text-violet-600 cursor-pointer"
+                          >
+                            <Archive className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
-                          title="删除持仓"
+                          title="彻底删除（仅用于误录，会清除该标的历史交易记录）"
                           onClick={() => {
-                            if (window.confirm(`确定删除 ${h.name} (${h.symbol}) 吗？`)) {
+                            if (
+                              window.confirm(
+                                `确定彻底删除 ${h.name} (${h.symbol}) 吗？\n\n⚠️ 注意：彻底删除会同时抹除该标的的历史交易与已实现盈亏！\n如果只是卖完清仓，请取消并点击紫色「一键清仓归档」图标，即可永久计入收益率与投资复盘。`
+                              )
+                            ) {
                               void onDeleteHolding(h.id);
                             }
                           }}
@@ -927,6 +1069,132 @@ export function HoldingsTab({
           </table>
         </div>
       </div>
+      )}
+
+      {(platformFilter === 'closed' || platformFilter === 'all' || closedProducts.length > 0) && (
+        <div className="rounded-2xl bg-white border border-slate-200/80 p-4 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                <Archive className="w-4 h-4 text-violet-600" />
+                <span>已清仓历史产品 ({closedProducts.length})</span>
+                {closedProducts.length > 0 && (
+                  <span className={`text-xs font-semibold ${pnlColorClass(reviewSummary.stats.closedRealizedPnlCny, scheme)}`}>
+                    累计落袋 {formatMoney(reviewSummary.stats.closedRealizedPnlCny, 'CNY', { signed: true, hide })}
+                  </span>
+                )}
+              </h3>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                所有已清仓产品均永久计入组合累计收益率、平台盈亏与「投资复盘」页，不再因清仓消失。
+              </p>
+            </div>
+            {onRecordClosedHolding && (
+              <button
+                type="button"
+                onClick={() => {
+                  setClosedForm({
+                    owner: scope === 'all' ? 'me' : scope,
+                    platform: 'schwab',
+                    symbol: '',
+                    name: '',
+                    market: 'US_STOCK',
+                    underlying_class: 'US_EQUITY',
+                    currency: 'USD',
+                    shares: '',
+                    avg_cost: '',
+                    sell_price: '',
+                    fee: '0',
+                    close_date: new Date().toISOString().slice(0, 10),
+                    realized_pnl_override: '',
+                    thesis: '',
+                  });
+                  setClosedModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1 rounded-xl bg-violet-50 hover:bg-violet-100 text-violet-700 px-3 py-1.5 text-xs font-medium cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>补录已清仓产品</span>
+              </button>
+            )}
+          </div>
+
+          {closedProducts.length > 0 ? (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 text-slate-500 border-y border-slate-200/80">
+                  <tr>
+                    <th className="py-2.5 px-3 text-left font-medium">标的 / 平台</th>
+                    <th className="py-2.5 px-3 text-right font-medium">清仓日期</th>
+                    <th className="py-2.5 px-3 text-right font-medium">卖出份额 / 成本均价</th>
+                    <th className="py-2.5 px-3 text-right font-medium">卖出均价</th>
+                    <th className="py-2.5 px-3 text-right font-medium">累计投入本金</th>
+                    <th className="py-2.5 px-3 text-right font-medium">已落袋盈亏 / 收益率</th>
+                    <th className="py-2.5 px-3 text-right font-medium">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {closedProducts.map((item) => {
+                    const pMeta = PLATFORM_META[item.platform] || PLATFORM_META.other;
+                    return (
+                      <tr key={item.key} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 px-3">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-slate-800">{item.name}</span>
+                            <span className="font-mono text-[11px] text-slate-400">{item.symbol}</span>
+                            <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 text-[10px] font-medium">已清仓</span>
+                          </div>
+                          <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400">
+                            <span className="px-1.5 py-0.5 rounded text-white font-medium text-[10px]" style={{ backgroundColor: pMeta.color }}>
+                              {pMeta.short}
+                            </span>
+                            <span>{ownerLabel(item.owner)}</span>
+                            <span>· {item.sellCount} 笔卖出</span>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-slate-600">{item.lastTxDate || '—'}</td>
+                        <td className="py-2.5 px-3 text-right text-slate-700">
+                          <div>{item.soldShares > 0 ? item.soldShares.toLocaleString('zh-CN', { maximumFractionDigits: 4 }) : '—'}</div>
+                          <div className="text-[11px] text-slate-400">
+                            均价 {item.avgCost > 0 ? item.avgCost.toFixed(4).replace(/\.?0+$/, '') : '—'}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-medium text-slate-700">
+                          {item.avgSellPrice > 0 ? item.avgSellPrice.toFixed(4).replace(/\.?0+$/, '') : '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-slate-700">
+                          {formatMoney(item.investedCostCny, 'CNY', { hide })}
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          <div className={`font-semibold ${pnlColorClass(item.totalPnlCny, scheme)}`}>
+                            {formatMoney(item.totalPnlCny, 'CNY', { signed: true, hide })}
+                          </div>
+                          <div className={`text-[11px] ${pnlColorClass(item.returnPct, scheme)}`}>
+                            {formatPct(item.returnPct)}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => onOpenSymbolNotes(item.symbol, item.name)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-700 text-[11px] font-medium cursor-pointer"
+                          >
+                            <BookOpen className="w-3 h-3" />
+                            <span>复盘</span>
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="text-xs text-slate-400 py-3">
+              暂无已清仓产品。当你在上方点击「一键清仓归档」或通过「卖出」将份额减为 0，或点击右上角「补录已清仓产品」后，都会归档展示在这里并自动计入收益率。
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="rounded-2xl bg-white border border-slate-200/80 p-4 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
@@ -1286,7 +1554,18 @@ export function HoldingsTab({
               </div>
               <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-slate-600 mb-1">数量/份额</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-slate-600">数量/份额</label>
+                    {txForm.tx_type === 'sell' && txHolding.shares > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setTxForm({ ...txForm, shares: String(txHolding.shares) })}
+                        className="text-[10px] text-violet-600 hover:underline font-medium cursor-pointer"
+                      >
+                        全部清仓
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="number"
                     step="any"
@@ -1809,6 +2088,175 @@ export function HoldingsTab({
         prefs={prefs}
         onImportConfirm={handleImportConfirm}
       />
+
+      {closedModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+          <form onSubmit={handleSubmitClosedHolding} className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">补录已清仓历史产品</h3>
+                <p className="text-[11px] text-slate-500">计入累计总收益率、平台盈亏与「投资复盘」，不会虚增当前持仓市值</p>
+              </div>
+              <button type="button" onClick={() => setClosedModalOpen(false)} className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer">
+                <X className="w-4 h-4 text-slate-500" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block text-slate-600 mb-1">平台 / 券商</label>
+                <select
+                  value={closedForm.platform}
+                  onChange={(e) => {
+                    const plat = e.target.value as PlatformKey;
+                    const meta = PLATFORM_META[plat];
+                    const mMeta = MARKET_META[meta.defaultMarket];
+                    setClosedForm({
+                      ...closedForm,
+                      platform: plat,
+                      market: meta.defaultMarket,
+                      currency: meta.defaultCurrency,
+                      underlying_class: mMeta.defaultUnderlying,
+                    });
+                  }}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
+                >
+                  {PLATFORM_ORDER.map((k) => (
+                    <option key={k} value={k}>
+                      {PLATFORM_META[k].label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">归属人</label>
+                <select
+                  value={closedForm.owner}
+                  onChange={(e) => setClosedForm({ ...closedForm, owner: e.target.value as OwnerKey })}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
+                >
+                  <option value="me">{settings.me_label}</option>
+                  <option value="partner">{settings.partner_label}</option>
+                  <option value="joint">{settings.joint_label}</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">代码</label>
+                <input
+                  required
+                  value={closedForm.symbol}
+                  onChange={(e) => setClosedForm({ ...closedForm, symbol: e.target.value })}
+                  placeholder="例如 NVDS / 510300"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">产品名称</label>
+                <input
+                  required
+                  value={closedForm.name}
+                  onChange={(e) => setClosedForm({ ...closedForm, name: e.target.value })}
+                  placeholder="例如 做空英伟达ETF"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">币种</label>
+                <select
+                  value={closedForm.currency}
+                  onChange={(e) => setClosedForm({ ...closedForm, currency: e.target.value as CurrencyCode })}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
+                >
+                  <option value="CNY">CNY (人民币)</option>
+                  <option value="USD">USD (美元)</option>
+                  <option value="HKD">HKD (港币)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">清仓日期</label>
+                <input
+                  type="date"
+                  required
+                  value={closedForm.close_date}
+                  onChange={(e) => setClosedForm({ ...closedForm, close_date: e.target.value })}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">卖出总份额</label>
+                <input
+                  type="number"
+                  step="any"
+                  required
+                  value={closedForm.shares}
+                  onChange={(e) => setClosedForm({ ...closedForm, shares: e.target.value })}
+                  placeholder="例如 50"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">买入成本均价 ({closedForm.currency})</label>
+                <input
+                  type="number"
+                  step="any"
+                  required
+                  value={closedForm.avg_cost}
+                  onChange={(e) => setClosedForm({ ...closedForm, avg_cost: e.target.value })}
+                  placeholder="例如 27.13"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">卖出成交均价 ({closedForm.currency})</label>
+                <input
+                  type="number"
+                  step="any"
+                  required
+                  value={closedForm.sell_price}
+                  onChange={(e) => setClosedForm({ ...closedForm, sell_price: e.target.value })}
+                  placeholder="例如 29.53"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-600 mb-1">手动指定已落袋盈亏 CNY (可选)</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={closedForm.realized_pnl_override}
+                  onChange={(e) => setClosedForm({ ...closedForm, realized_pnl_override: e.target.value })}
+                  placeholder="留空则按买卖差价自动换算"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-slate-600 mb-1">清仓复盘 / 操作逻辑</label>
+                <input
+                  value={closedForm.thesis}
+                  onChange={(e) => setClosedForm({ ...closedForm, thesis: e.target.value })}
+                  placeholder="例如：达到目标止盈位落袋"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+              </div>
+            </div>
+            <div className="px-5 py-3.5 border-t border-slate-100 flex justify-end gap-2 bg-slate-50/70">
+              <button
+                type="button"
+                onClick={() => setClosedModalOpen(false)}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs text-slate-600 hover:bg-white cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-medium cursor-pointer disabled:opacity-60"
+              >
+                {saving ? '保存中...' : '保存并计入复盘'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

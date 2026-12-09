@@ -143,6 +143,8 @@ export interface PortfolioSnapshot {
   breakdown?: {
     by_platform?: Record<string, number>;
     by_underlying?: Record<string, number>;
+    invested_value_cny?: number;
+    invested_cost_cny?: number;
   };
 }
 

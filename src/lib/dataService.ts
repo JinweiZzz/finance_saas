@@ -135,7 +135,9 @@ export async function fetchWorkspaceData(demoMode: boolean): Promise<WorkspaceDa
     quotesRes,
     fxRes,
     snapshotsRes,
-    benchmarksRes,
+    benchmarksPage1,
+    benchmarksPage2,
+    benchmarksPage3,
     notesRes,
     commentsRes,
     txRes,
@@ -145,13 +147,25 @@ export async function fetchWorkspaceData(demoMode: boolean): Promise<WorkspaceDa
     supabase.from('holdings').select('*').order('updated_at', { ascending: false }),
     supabase.from('market_quotes').select('*'),
     supabase.from('fx_rates').select('*'),
-    supabase.from('portfolio_snapshots').select('*').order('snapshot_date', { ascending: true }).limit(2000),
-    supabase.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: true }).limit(3000),
+    supabase.from('portfolio_snapshots').select('*').order('snapshot_date', { ascending: false }).range(0, 999),
+    supabase.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: false }).range(0, 999),
+    supabase.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: false }).range(1000, 1999),
+    supabase.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: false }).range(2000, 2999),
     supabase.from('journal_notes').select('*').order('is_pinned', { ascending: false }).order('updated_at', { ascending: false }),
     supabase.from('note_comments').select('*').order('created_at', { ascending: true }),
-    supabase.from('transactions').select('*').order('tx_date', { ascending: false }).limit(500),
-    supabase.from('cash_flows').select('*').order('flow_date', { ascending: false }).limit(200),
+    supabase.from('transactions').select('*').order('tx_date', { ascending: false }).range(0, 999),
+    supabase.from('cash_flows').select('*').order('flow_date', { ascending: false }).range(0, 499),
   ]);
+
+  const mergedBenchmarks: BenchmarkPoint[] = [
+    ...((benchmarksPage1.error ? [] : (benchmarksPage1.data as BenchmarkPoint[])) || []),
+    ...((benchmarksPage2.error ? [] : (benchmarksPage2.data as BenchmarkPoint[])) || []),
+    ...((benchmarksPage3.error ? [] : (benchmarksPage3.data as BenchmarkPoint[])) || []),
+  ].sort((a, b) => a.trade_date.localeCompare(b.trade_date));
+
+  const sortedSnapshots: PortfolioSnapshot[] = ((snapshotsRes.data as PortfolioSnapshot[]) || [])
+    .slice()
+    .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date));
 
   // Note: benchmarksRes & cashFlowsRes may fail gracefully if user hasn't run migration_002 yet
   const firstError =
@@ -172,8 +186,8 @@ export async function fetchWorkspaceData(demoMode: boolean): Promise<WorkspaceDa
     holdings: (holdingsRes.data as Holding[]) || [],
     quotes: (quotesRes.data as MarketQuote[]) || [],
     fxRates: (fxRes.data as FxRate[]) || [],
-    snapshots: (snapshotsRes.data as PortfolioSnapshot[]) || [],
-    benchmarks: (benchmarksRes.data as BenchmarkPoint[]) || [],
+    snapshots: sortedSnapshots,
+    benchmarks: mergedBenchmarks,
     notes: (notesRes.data as JournalNote[]) || [],
     comments: (commentsRes.data as NoteComment[]) || [],
     transactions: (txRes.data as Transaction[]) || [],
@@ -290,6 +304,101 @@ export async function recordTransactionAndAdjustHolding(
       .eq('id', holding.id);
     if (hErr) throw new Error(hErr.message);
   }
+}
+
+export async function recordClosedHolding(
+  demoMode: boolean,
+  payload: {
+    owner: Holding['owner'];
+    platform: Holding['platform'];
+    symbol: string;
+    name: string;
+    market: Holding['market'];
+    underlying_class: Holding['underlying_class'];
+    currency: Holding['currency'];
+    shares: number;
+    avg_cost: number;
+    sell_price: number;
+    fee: number;
+    close_date: string;
+    realized_pnl_cny: number;
+    thesis: string;
+  }
+): Promise<void> {
+  const cleanSymbol = payload.symbol.trim().toUpperCase();
+  const cleanName = payload.name.trim();
+  const holdingPayload: Omit<Holding, 'id'> = {
+    owner: payload.owner,
+    platform: payload.platform,
+    symbol: cleanSymbol,
+    name: cleanName,
+    market: payload.market,
+    underlying_class: payload.underlying_class,
+    currency: payload.currency,
+    shares: 0,
+    avg_cost: Number(payload.avg_cost.toFixed(6)),
+    manual_price: Number(payload.sell_price.toFixed(6)),
+    quote_symbol: cleanSymbol,
+    tags: ['已清仓'],
+    notes: payload.thesis.trim(),
+    is_active: false,
+  };
+
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    const holdingId = `demo-closed-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    state.holdings.unshift({ ...holdingPayload, id: holdingId, updated_at: new Date().toISOString() });
+    state.transactions.unshift({
+      id: `tx-${Date.now()}`,
+      holding_id: holdingId,
+      owner: payload.owner,
+      platform: payload.platform,
+      symbol: cleanSymbol,
+      name: cleanName,
+      currency: payload.currency,
+      tx_type: 'sell',
+      tx_date: payload.close_date,
+      shares: Number(payload.shares.toFixed(6)),
+      price: Number(payload.sell_price.toFixed(6)),
+      fee: Number((payload.fee || 0).toFixed(4)),
+      realized_pnl_cny: Number(payload.realized_pnl_cny.toFixed(2)),
+      thesis: payload.thesis.trim() || '历史清仓补录',
+      created_at: new Date().toISOString(),
+    });
+    saveDemoState(state);
+    return;
+  }
+
+  const { data: createdHolding, error: hErr } = await supabase
+    .from('holdings')
+    .insert(holdingPayload)
+    .select()
+    .single();
+  if (hErr) throw new Error(hErr.message);
+
+  const txPayload: Omit<Transaction, 'id'> = {
+    holding_id: (createdHolding as Holding).id,
+    owner: payload.owner,
+    platform: payload.platform,
+    symbol: cleanSymbol,
+    name: cleanName,
+    currency: payload.currency,
+    tx_type: 'sell',
+    tx_date: payload.close_date,
+    shares: Number(payload.shares.toFixed(6)),
+    price: Number(payload.sell_price.toFixed(6)),
+    fee: Number((payload.fee || 0).toFixed(4)),
+    realized_pnl_cny: Number(payload.realized_pnl_cny.toFixed(2)),
+    thesis: payload.thesis.trim() || '历史清仓补录',
+  };
+
+  let { error: txErr } = await supabase.from('transactions').insert(txPayload);
+  if (txErr && txErr.message.includes('realized_pnl_cny')) {
+    const { realized_pnl_cny: _omit, ...legacyPayload } = txPayload;
+    const retry = await supabase.from('transactions').insert(legacyPayload);
+    txErr = retry.error;
+  }
+  if (txErr) throw new Error(txErr.message);
 }
 
 export async function addCashFlow(
@@ -523,8 +632,16 @@ export async function saveManualSnapshotNow(
 
   const built: PortfolioSnapshot[] = scopes.map((scope) => {
     const enriched = enrichHoldings(params.holdings, params.quotes, params.fxRates, scope);
-    const summary = summarizePortfolio(enriched);
-    const realizedPnlCny = computeRealizedPnlCny(params.transactions, scope);
+    const summary = summarizePortfolio(
+      enriched,
+      params.transactions,
+      params.fxRates,
+      scope,
+      params.quotes,
+      params.todayDate,
+      params.holdings
+    );
+    const realizedPnlCny = computeRealizedPnlCny(params.transactions, scope, params.fxRates);
     const totalPnlCny = summary.totalPnlCny + realizedPnlCny;
 
     const unitNav = computeLiveUnitNav({
@@ -534,6 +651,8 @@ export async function saveManualSnapshotNow(
       todayDate: params.todayDate,
       totalValueCny: summary.totalValueCny,
       totalCostCny: summary.totalCostCny,
+      investedValueCny: summary.investedValueCny,
+      investedCostCny: summary.investedCostCny,
       realizedPnlCny,
     });
     const netShares = unitNav > 0 ? summary.totalValueCny / unitNav : 0;
@@ -574,6 +693,8 @@ export async function saveManualSnapshotNow(
       breakdown: {
         by_platform: byPlatform,
         by_underlying: byUnderlying,
+        invested_value_cny: Number(summary.investedValueCny.toFixed(2)),
+        invested_cost_cny: Number(summary.investedCostCny.toFixed(2)),
       },
     };
   });

@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildComparisonSeries,
-  computeLiveUnitNav,
+  buildProductReviewSummary,
   computeRealizedPnlCny,
+  computeLiveUnitNav,
   enrichHoldings,
   isReceivableHolding,
   resolvePresetStartDate,
@@ -425,5 +426,315 @@ describe('Schwab CSV parser', () => {
     expect(parsed[0].avg_cost).toBeCloseTo(450, 2);
     expect(parsed[2].market).toBe('CASH');
     expect(parsed[2].shares).toBeCloseTo(1250.5, 2);
+  });
+});
+
+describe('Closed holdings review, legacy dividend fallback & benchmark outlier guard', () => {
+  it('recovers legacy dividend realized PnL when realized_pnl_cny is 0', () => {
+    const txs = [
+      {
+        id: 'tx-div',
+        owner: 'joint' as const,
+        platform: 'schwab' as const,
+        symbol: 'SGOV',
+        name: 'SGOV',
+        currency: 'USD' as const,
+        tx_type: 'dividend' as const,
+        tx_date: '2026-12-04',
+        shares: 13.57,
+        price: 1.0,
+        fee: 0,
+        realized_pnl_cny: 0,
+        thesis: '',
+      },
+      {
+        id: 'tx-sell',
+        owner: 'joint' as const,
+        platform: 'schwab' as const,
+        symbol: 'NVDS',
+        name: 'NVDS',
+        currency: 'USD' as const,
+        tx_type: 'sell' as const,
+        tx_date: '2026-12-07',
+        shares: 25,
+        price: 30.06,
+        fee: 0,
+        realized_pnl_cny: 488.58,
+        thesis: '',
+      },
+    ];
+    const total = computeRealizedPnlCny(txs, 'all', [{ pair: 'USD_CNY', rate: 6.68 }]);
+    expect(total).toBeCloseTo(488.58 + 13.57 * 6.68, 1);
+  });
+
+  it('includes liquidated holdings like NVDS in product review, win-rate, and platform attribution', () => {
+    const holdings = [
+      {
+        id: 'h-nvds',
+        owner: 'joint' as const,
+        platform: 'schwab' as const,
+        symbol: 'NVDS',
+        name: 'TRADR 1.5X SHORT NVDA',
+        market: 'US_ETF' as const,
+        underlying_class: 'US_EQUITY' as const,
+        currency: 'USD' as const,
+        shares: 0,
+        avg_cost: 27.13,
+        manual_price: null,
+        quote_symbol: 'NVDS',
+        tags: [],
+        notes: '',
+        is_active: false,
+      },
+      {
+        id: 'h-qqq',
+        owner: 'joint' as const,
+        platform: 'schwab' as const,
+        symbol: 'QQQ',
+        name: 'INVESCO QQQ',
+        market: 'US_ETF' as const,
+        underlying_class: 'US_EQUITY' as const,
+        currency: 'USD' as const,
+        shares: 2,
+        avg_cost: 660,
+        manual_price: null,
+        quote_symbol: 'QQQ',
+        tags: [],
+        notes: '',
+        is_active: true,
+      },
+    ];
+    const quotes = [
+      {
+        symbol: 'QQQ',
+        market: 'US_ETF' as const,
+        name: 'QQQ',
+        price: 650,
+        prev_close: 655,
+        change_pct: -0.76,
+        currency: 'USD' as const,
+        is_estimated: false,
+        source: 'yahoo',
+      },
+    ];
+    const fxRates = [{ pair: 'USD_CNY', rate: 6.68 }];
+    const txs = [
+      {
+        id: 'tx-1',
+        holding_id: 'h-nvds',
+        owner: 'joint' as const,
+        platform: 'schwab' as const,
+        symbol: 'NVDS',
+        name: 'TRADR 1.5X SHORT NVDA',
+        currency: 'USD' as const,
+        tx_type: 'sell' as const,
+        tx_date: '2026-12-07',
+        shares: 50,
+        price: 29.53,
+        fee: 0,
+        realized_pnl_cny: 800.59,
+        thesis: '止盈清仓',
+      },
+    ];
+
+    const review = buildProductReviewSummary({
+      holdings,
+      quotes,
+      fxRates,
+      transactions: txs,
+      scope: 'all',
+    });
+
+    expect(review.stats.totalProducts).toBe(2);
+    expect(review.stats.closedCount).toBe(1);
+    expect(review.stats.closedRealizedPnlCny).toBeCloseTo(800.59, 2);
+    expect(review.stats.winRatePct).toBeCloseTo(50, 1);
+    const nvds = review.closedItems[0];
+    expect(nvds.symbol).toBe('NVDS');
+    expect(nvds.returnPct).toBeGreaterThan(8);
+
+    const enriched = enrichHoldings(holdings, quotes, fxRates, 'all');
+    const summary = summarizePortfolio(enriched, txs, fxRates, 'all');
+    const schwab = summary.byPlatform.find((p) => p.key === 'schwab')!;
+    expect(schwab.realizedPnlCny).toBeCloseTo(800.59, 2);
+    expect(schwab.pnlCny).toBeCloseTo((650 - 660) * 2 * 6.68 + 800.59, 1);
+  });
+
+  it('filters out impossible single-day benchmark price glitches (e.g. NDX100 26454 -> 9.63)', () => {
+    const snapshots = [
+      {
+        snapshot_date: '2026-12-07',
+        scope: 'all' as const,
+        total_value_cny: 100000,
+        total_cost_cny: 100000,
+        total_pnl_cny: 0,
+        daily_pnl_cny: 0,
+        return_pct: 0,
+        unit_nav: 1,
+      },
+      {
+        snapshot_date: '2026-12-08',
+        scope: 'all' as const,
+        total_value_cny: 101000,
+        total_cost_cny: 100000,
+        total_pnl_cny: 1000,
+        daily_pnl_cny: 1000,
+        return_pct: 1,
+        unit_nav: 1.01,
+      },
+    ];
+    const benchmarks = [
+      { benchmark_code: 'NDX100' as const, trade_date: '2026-12-07', close_price: 26454.18 },
+      { benchmark_code: 'NDX100' as const, trade_date: '2026-12-08', close_price: 9.63 },
+    ];
+    const comp = buildComparisonSeries({
+      snapshots,
+      benchmarks,
+      scope: 'all',
+      selectedBenchmarks: ['NDX100'],
+      startDate: '2026-12-07',
+      endDate: '2026-12-08',
+    });
+    expect(comp.benchmarkReturns.NDX100.periodReturnPct).toBe(0);
+  });
+});
+
+describe('Invested-only denominator & same-day liquidation daily PnL', () => {
+  it('excludes cash & receivables from daily/total return denominators and includes same-day sell vs prev_close', () => {
+    const holdings = [
+      {
+        id: 'h-etf',
+        owner: 'me' as const,
+        platform: 'gtht' as const,
+        symbol: '510300',
+        name: '沪深300ETF',
+        market: 'CN_ETF' as const,
+        underlying_class: 'CN_EQUITY' as const,
+        currency: 'CNY' as const,
+        shares: 10000,
+        avg_cost: 4.0,
+        manual_price: null,
+        quote_symbol: '510300',
+        tags: [],
+        notes: '',
+        is_active: true,
+      },
+      {
+        id: 'h-sold',
+        owner: 'me' as const,
+        platform: 'gtht' as const,
+        symbol: '512800',
+        name: '银行ETF',
+        market: 'CN_ETF' as const,
+        underlying_class: 'CN_EQUITY' as const,
+        currency: 'CNY' as const,
+        shares: 0,
+        avg_cost: 1.0,
+        manual_price: null,
+        quote_symbol: '512800',
+        tags: [],
+        notes: '',
+        is_active: false,
+      },
+      {
+        id: 'h-cash',
+        owner: 'me' as const,
+        platform: 'other' as const,
+        symbol: 'CASH_CNY',
+        name: '现金',
+        market: 'CASH' as const,
+        underlying_class: 'CASH' as const,
+        currency: 'CNY' as const,
+        shares: 200000,
+        avg_cost: 1.0,
+        manual_price: 1.0,
+        quote_symbol: 'CASH_CNY',
+        tags: [],
+        notes: '',
+        is_active: true,
+      },
+      {
+        id: 'h-loan',
+        owner: 'me' as const,
+        platform: 'other' as const,
+        symbol: 'LOAN_PARENTS',
+        name: '父母债权',
+        market: 'FIXED' as const,
+        underlying_class: 'OTHER' as const,
+        currency: 'CNY' as const,
+        shares: 350000,
+        avg_cost: 1.0,
+        manual_price: 1.0,
+        quote_symbol: 'LOAN_PARENTS',
+        tags: ['债权', 'receivable'],
+        notes: '',
+        is_active: true,
+      },
+    ];
+    const quotes = [
+      {
+        symbol: '510300',
+        market: 'CN_ETF' as const,
+        name: '沪深300ETF',
+        price: 4.04,
+        prev_close: 4.0,
+        change_pct: 1.0,
+        currency: 'CNY' as const,
+        is_estimated: false,
+        source: 'tencent',
+      },
+      {
+        symbol: '512800',
+        market: 'CN_ETF' as const,
+        name: '银行ETF',
+        price: 1.25,
+        prev_close: 1.2,
+        change_pct: 4.17,
+        currency: 'CNY' as const,
+        is_estimated: false,
+        source: 'tencent',
+      },
+    ];
+    const txs = [
+      {
+        id: 'tx-sell-today',
+        holding_id: 'h-sold',
+        owner: 'me' as const,
+        platform: 'gtht' as const,
+        symbol: '512800',
+        name: '银行ETF',
+        currency: 'CNY' as const,
+        tx_type: 'sell' as const,
+        tx_date: '2026-12-09',
+        shares: 10000,
+        price: 1.26, // +0.06 above prev_close 1.20 -> +600 today gain
+        fee: 0,
+        realized_pnl_cny: 2600,
+        thesis: '今日清仓止盈',
+      },
+    ];
+
+    const enriched = enrichHoldings(holdings, quotes, [{ pair: 'CNY_CNY', rate: 1 }], 'all');
+    const summary = summarizePortfolio(
+      enriched,
+      txs,
+      [{ pair: 'CNY_CNY', rate: 1 }],
+      'all',
+      quotes,
+      '2026-12-09',
+      holdings
+    );
+
+    // Active ETF daily PnL = (4.04 - 4.00) * 10000 = +400
+    // Sold today ETF daily PnL vs prev_close = (1.26 - 1.20) * 10000 = +600
+    // Total daily PnL = +1000
+    // Denominator = prev_close(510300)=40,000 + prev_close(512800)=12,000 = 52,000 (excludes 200k cash + 350k loan!)
+    expect(summary.investedValueCny).toBeCloseTo(40400, 2);
+    expect(summary.cashValueCny).toBeCloseTo(200000, 2);
+    expect(summary.receivableValueCny).toBeCloseTo(350000, 2);
+    expect(summary.soldTodayDailyPnlCny).toBeCloseTo(600, 2);
+    expect(summary.dailyPnlCny).toBeCloseTo(1000, 2);
+    expect(summary.dailyPnlPct).toBeCloseTo((1000 / 52000) * 100, 4);
+    expect(summary.totalPnlPct).toBeCloseTo((400 / 40000) * 100, 4);
   });
 });

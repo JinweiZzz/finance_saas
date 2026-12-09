@@ -22,6 +22,7 @@ import {
   fetchLatestGithubSyncRun,
   fetchWorkspaceData,
   loadLocalPrefs,
+  recordClosedHolding,
   recordTransactionAndAdjustHolding,
   resetDemoState,
   saveLocalPrefs,
@@ -137,7 +138,24 @@ export default function App() {
     return enrichHoldings(data.holdings, data.quotes, data.fxRates, 'all');
   }, [data]);
 
-  const summary = useMemo(() => summarizePortfolio(enrichedHoldings), [enrichedHoldings]);
+  const todayDateStr = useMemo(
+    () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }),
+    []
+  );
+
+  const summary = useMemo(
+    () =>
+      summarizePortfolio(
+        enrichedHoldings,
+        data?.transactions || [],
+        data?.fxRates || [],
+        scope,
+        data?.quotes || [],
+        todayDateStr,
+        data?.holdings || []
+      ),
+    [enrichedHoldings, data?.transactions, data?.fxRates, data?.quotes, data?.holdings, scope, todayDateStr]
+  );
 
   const fxMap = useMemo(() => buildFxMap(data?.fxRates || []), [data?.fxRates]);
   const lastQuoteUpdatedAt = useMemo(() => {
@@ -279,7 +297,7 @@ export default function App() {
   const navItems: { key: TabKey; label: string; icon: typeof LayoutDashboard }[] = [
     { key: 'overview', label: '总览看板', icon: LayoutDashboard },
     { key: 'holdings', label: '持仓管理', icon: Briefcase },
-    { key: 'journal', label: '心得学习', icon: BookOpen },
+    { key: 'journal', label: '投资复盘', icon: BookOpen },
     { key: 'settings', label: '设置', icon: Settings },
   ];
 
@@ -329,7 +347,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2">
-            {(tab === 'overview' || tab === 'holdings') && (
+            {(tab === 'overview' || tab === 'holdings' || tab === 'journal') && (
               <div className="inline-flex rounded-xl bg-slate-100 p-0.5 text-[11px] font-medium">
                 {scopeOptions.map((opt) => (
                   <button
@@ -389,6 +407,9 @@ export default function App() {
             holdings={enrichedHoldings}
             snapshots={data.snapshots}
             benchmarks={data.benchmarks}
+            allRawHoldings={data.holdings}
+            quotes={data.quotes}
+            fxRates={data.fxRates}
             transactions={data.transactions}
             cashFlows={data.cashFlows}
             scope={scope}
@@ -413,6 +434,9 @@ export default function App() {
             holdings={enrichedHoldings}
             allEnrichedHoldings={allEnrichedHoldings}
             allRawHoldings={data.holdings}
+            quotes={data.quotes}
+            fxRates={data.fxRates}
+            transactions={data.transactions}
             cashFlows={data.cashFlows}
             fxMap={fxMap}
             settings={data.settings}
@@ -431,6 +455,11 @@ export default function App() {
               await recordTransactionAndAdjustHolding(demoMode, h, tx, h.fxRateToCny);
               await reload();
               showToast('交易已入账，已实现盈亏与成本已同步更新');
+            }}
+            onRecordClosedHolding={async (payload) => {
+              await recordClosedHolding(demoMode, payload);
+              await reload();
+              showToast('已清仓产品已补录，收益率与投资复盘已同步更新');
             }}
             onAddCashFlow={async (cf) => {
               await addCashFlow(demoMode, cf);
@@ -455,6 +484,11 @@ export default function App() {
             notes={data.notes}
             comments={data.comments}
             holdings={data.holdings}
+            quotes={data.quotes}
+            fxRates={data.fxRates}
+            transactions={data.transactions}
+            scope={scope}
+            prefs={prefs}
             settings={data.settings}
             currentUserRole={currentUserRole}
             currentUserEmail={session?.user?.email}
