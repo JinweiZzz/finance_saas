@@ -7,6 +7,7 @@ import {
   enrichHoldings,
   isReceivableHolding,
   resolvePresetStartDate,
+  resolveQuotesForUsMode,
   summarizePortfolio,
 } from './calculations';
 import { parseHoldingsCsv } from './parsers';
@@ -736,5 +737,122 @@ describe('Invested-only denominator & same-day liquidation daily PnL', () => {
     expect(summary.dailyPnlCny).toBeCloseTo(1000, 2);
     expect(summary.dailyPnlPct).toBeCloseTo((1000 / 52000) * 100, 4);
     expect(summary.totalPnlPct).toBeCloseTo((400 / 40000) * 100, 4);
+  });
+});
+
+describe('US T-1 + CN same-day benchmark alignment', () => {
+  it('pairs Friday US benchmark with Monday A-share and locks Monday night US out of Monday', () => {
+    const snapshots: PortfolioSnapshot[] = [
+      { snapshot_date: '2026-12-04', scope: 'all', total_value_cny: 100000, total_cost_cny: 100000, total_pnl_cny: 0, daily_pnl_cny: 0, return_pct: 0, unit_nav: 1.0 },
+      { snapshot_date: '2026-12-07', scope: 'all', total_value_cny: 102000, total_cost_cny: 100000, total_pnl_cny: 2000, daily_pnl_cny: 2000, return_pct: 2, unit_nav: 1.02 },
+    ];
+    const benchmarks: BenchmarkPoint[] = [
+      // CSI300 (A-share): Fri 12-04 -> Mon 12-07 (+1%)
+      { benchmark_code: 'CSI300', trade_date: '2026-12-04', close_price: 4000 },
+      { benchmark_code: 'CSI300', trade_date: '2026-12-07', close_price: 4040 },
+      // SP500 (US): Thu 12-03 = 6000, Fri 12-04 = 6120 (+2%), Mon 12-07 = 5814 (-5%)
+      { benchmark_code: 'SP500', trade_date: '2026-12-03', close_price: 6000 },
+      { benchmark_code: 'SP500', trade_date: '2026-12-04', close_price: 6120 },
+      { benchmark_code: 'SP500', trade_date: '2026-12-07', close_price: 5814 },
+    ];
+
+    // On Monday 2026-12-07, multi-day range [12-07, 12-07] anchored to Fri 12-04:
+    // CSI300: 12-04 -> 12-07 = +1%
+    // SP500:  12-03 (< 12-04) -> 12-04 (< 12-07) = +2% (does NOT leak Mon 12-07 US!)
+    const multiDay = buildComparisonSeries({
+      snapshots,
+      benchmarks,
+      scope: 'all',
+      selectedBenchmarks: ['CSI300', 'SP500'],
+      startDate: '2026-12-07',
+      endDate: '2026-12-07',
+    });
+    expect(multiDay.benchmarkReturns.CSI300.periodReturnPct).toBeCloseTo(1, 2);
+    expect(multiDay.benchmarkReturns.SP500.periodReturnPct).toBeCloseTo(2, 2);
+
+    // Same for 今日 view on Monday 2026-12-07 even if Mon US bar already exists
+    const todayView = buildComparisonSeries({
+      snapshots,
+      benchmarks,
+      scope: 'all',
+      selectedBenchmarks: ['CSI300', 'SP500'],
+      startDate: '2026-12-07',
+      endDate: '2026-12-07',
+      liveToday: {
+        date: '2026-12-07',
+        totalValueCny: 102000,
+        returnPct: 2,
+        totalCostCny: 100000,
+        realizedPnlCny: 0,
+        dailyPnlCny: 2000,
+        dailyPnlPct: 2,
+      },
+    });
+    expect(todayView.benchmarkReturns.CSI300.periodReturnPct).toBeCloseTo(1, 2);
+    expect(todayView.benchmarkReturns.SP500.periodReturnPct).toBeCloseTo(2, 2);
+  });
+});
+
+describe('Settled vs Live US quote mode toggle', () => {
+  it('switches between settled T-1 US quotes and live __US_LIVE__ shadow quotes cleanly', () => {
+    const rawQuotes: MarketQuote[] = [
+      { symbol: 'QQQ', market: 'US_ETF', price: 654.41, prev_close: 672.16, change_pct: -2.64, currency: 'USD', is_estimated: false, source: 'tencent_kline_us_aligned' },
+      { symbol: '__US_LIVE__:QQQ', market: 'US_ETF', price: 644.16, prev_close: 654.41, change_pct: -1.57, currency: 'USD', is_estimated: false, source: 'tencent_us_live' },
+      { symbol: '600519', market: 'CN_STOCK', price: 1500, prev_close: 1480, change_pct: 1.35, currency: 'CNY', is_estimated: false, source: 'eastmoney' },
+    ];
+
+    const settled = resolveQuotesForUsMode(rawQuotes, 'settled');
+    expect(settled.map((q) => q.symbol).sort()).toEqual(['600519', 'QQQ']);
+    expect(settled.find((q) => q.symbol === 'QQQ')?.price).toBeCloseTo(654.41, 2);
+
+    const live = resolveQuotesForUsMode(rawQuotes, 'live');
+    expect(live.map((q) => q.symbol).sort()).toEqual(['600519', 'QQQ']);
+    expect(live.find((q) => q.symbol === 'QQQ')?.price).toBeCloseTo(644.16, 2);
+    expect(live.find((q) => q.symbol === 'QQQ')?.prev_close).toBeCloseTo(654.41, 2);
+  });
+
+  it('uses latest US benchmark bar in live mode vs T-1 US bar in settled mode', () => {
+    const snapshots: PortfolioSnapshot[] = [
+      { snapshot_date: '2026-12-04', scope: 'all', total_value_cny: 100000, total_cost_cny: 100000, total_pnl_cny: 0, daily_pnl_cny: 0, return_pct: 0, unit_nav: 1.0 },
+    ];
+    const benchmarks: BenchmarkPoint[] = [
+      { benchmark_code: 'SP500', trade_date: '2026-12-03', close_price: 6000 },
+      { benchmark_code: 'SP500', trade_date: '2026-12-04', close_price: 6120 }, // Fri +2%
+      { benchmark_code: 'SP500', trade_date: '2026-12-07', close_price: 5814 }, // Mon -5%
+    ];
+
+    const liveToday = {
+      date: '2026-12-07',
+      totalValueCny: 98000,
+      returnPct: -2,
+      totalCostCny: 100000,
+      realizedPnlCny: 0,
+      dailyPnlCny: -2000,
+      dailyPnlPct: -2,
+    };
+
+    const settledComp = buildComparisonSeries({
+      snapshots,
+      benchmarks,
+      scope: 'all',
+      selectedBenchmarks: ['SP500'],
+      startDate: '2026-12-07',
+      endDate: '2026-12-07',
+      usQuoteMode: 'settled',
+      liveToday,
+    });
+    expect(settledComp.benchmarkReturns.SP500.periodReturnPct).toBeCloseTo(2, 2);
+
+    const liveComp = buildComparisonSeries({
+      snapshots,
+      benchmarks,
+      scope: 'all',
+      selectedBenchmarks: ['SP500'],
+      startDate: '2026-12-07',
+      endDate: '2026-12-07',
+      usQuoteMode: 'live',
+      liveToday,
+    });
+    expect(liveComp.benchmarkReturns.SP500.periodReturnPct).toBeCloseTo(-5, 2);
   });
 });

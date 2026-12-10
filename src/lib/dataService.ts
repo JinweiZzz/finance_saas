@@ -52,6 +52,7 @@ export interface WorkspaceData {
 export const DEFAULT_LOCAL_PREFS: LocalPreferences = {
   colorScheme: 'cn',
   hideAmounts: false,
+  usQuoteMode: 'settled',
   aiBaseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
   aiApiKey: '',
   aiModel: '',

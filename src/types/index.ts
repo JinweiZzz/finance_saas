@@ -196,9 +196,12 @@ export interface EnrichedHolding extends Holding {
   weightPct: number;
 }
 
+export type UsQuoteMode = 'settled' | 'live';
+
 export interface LocalPreferences {
   colorScheme: 'cn' | 'us';
   hideAmounts: boolean;
+  usQuoteMode?: UsQuoteMode;
   aiBaseUrl: string;
   aiApiKey: string;
   aiModel: string;

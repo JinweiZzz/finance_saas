@@ -12,6 +12,7 @@ import type {
   ScopeKey,
   Transaction,
   UnderlyingClass,
+  UsQuoteMode,
 } from '../types';
 import { PLATFORM_META, UNDERLYING_META } from '../types';
 
@@ -56,6 +57,50 @@ export function isInvestmentHolding(
 export function getFxToCny(currency: CurrencyCode | string, fxMap: Record<string, number>): number {
   if (currency === 'CNY') return 1;
   return fxMap[`${currency}_CNY`] || 1;
+}
+
+export const US_LIVE_QUOTE_PREFIX = '__US_LIVE__:';
+
+/**
+ * Resolves the effective quotes array for the chosen US market viewing mode:
+ * - 'settled' (default): strips `__US_LIVE__:` shadow rows so US holdings use
+ *   the strictly T-1 settled session (prev US + today CN = today's return).
+ * - 'live': overlays `__US_LIVE__:{symbol}` rows onto `{symbol}` so US holdings
+ *   display real-time/latest US session price & daily change.
+ */
+export function resolveQuotesForUsMode(
+  quotes: MarketQuote[],
+  usQuoteMode: UsQuoteMode = 'settled'
+): MarketQuote[] {
+  const baseByUpper = new Map<string, MarketQuote>();
+  const liveByUpper = new Map<string, MarketQuote>();
+
+  for (const q of quotes) {
+    const rawSym = (q.symbol || '').trim();
+    const upper = rawSym.toUpperCase();
+    if (!upper) continue;
+    if (upper.startsWith(US_LIVE_QUOTE_PREFIX)) {
+      const targetSym = rawSym.slice(US_LIVE_QUOTE_PREFIX.length).trim();
+      if (targetSym) {
+        liveByUpper.set(targetSym.toUpperCase(), { ...q, symbol: targetSym });
+      }
+    } else {
+      baseByUpper.set(upper, q);
+    }
+  }
+
+  if (usQuoteMode === 'live') {
+    for (const [symUpper, liveQ] of liveByUpper.entries()) {
+      const existing = baseByUpper.get(symUpper);
+      baseByUpper.set(symUpper, {
+        ...liveQ,
+        symbol: existing?.symbol || liveQ.symbol,
+        name: liveQ.name || existing?.name,
+      });
+    }
+  }
+
+  return Array.from(baseByUpper.values());
 }
 
 export function enrichHoldings(
@@ -716,6 +761,7 @@ export function buildComparisonSeries(params: {
   selectedBenchmarks: BenchmarkCode[];
   startDate?: string | null;
   endDate?: string | null;
+  usQuoteMode?: UsQuoteMode;
   liveToday?: {
     date: string;
     totalValueCny: number;
@@ -819,14 +865,51 @@ export function buildComparisonSeries(params: {
     benchSorted.set(code, cleaned);
   }
 
-  function lookupPriceOnOrBefore(
+  const US_BENCHMARKS = new Set<string>(['SP500', 'NDX100']);
+
+  function resolveUsCutoffDate(targetDate: string): string {
+    const dt = new Date(`${targetDate}T00:00:00Z`);
+    if (Number.isNaN(dt.getTime())) return targetDate;
+    const day = dt.getUTCDay();
+    if (day === 6) {
+      dt.setUTCDate(dt.getUTCDate() - 1);
+      return dt.toISOString().slice(0, 10);
+    }
+    if (day === 0) {
+      dt.setUTCDate(dt.getUTCDate() - 2);
+      return dt.toISOString().slice(0, 10);
+    }
+    return targetDate;
+  }
+
+  function resolveExpectedUsTradeDate(cutoffDate: string): string {
+    const dt = new Date(`${cutoffDate}T00:00:00Z`);
+    if (Number.isNaN(dt.getTime())) return cutoffDate;
+    const day = dt.getUTCDay();
+    if (day === 1) {
+      dt.setUTCDate(dt.getUTCDate() - 3);
+    } else if (day === 0) {
+      dt.setUTCDate(dt.getUTCDate() - 2);
+    } else {
+      dt.setUTCDate(dt.getUTCDate() - 1);
+    }
+    return dt.toISOString().slice(0, 10);
+  }
+
+  const useSettledUsAlignment = (params.usQuoteMode || 'settled') !== 'live';
+
+  function lookupBenchmarkPrice(
+    code: string,
     list: { date: string; close: number }[],
     targetDate: string
   ): number | null {
     if (!list.length) return null;
+    const isUsSettled = useSettledUsAlignment && US_BENCHMARKS.has(code);
+    const cutoff = isUsSettled ? resolveUsCutoffDate(targetDate) : targetDate;
     let found: number | null = null;
     for (const item of list) {
-      if (item.date <= targetDate) found = item.close;
+      const ok = isUsSettled ? item.date < cutoff : item.date <= cutoff;
+      if (ok) found = item.close;
       else break;
     }
     if (found != null) return found;
@@ -834,16 +917,26 @@ export function buildComparisonSeries(params: {
   }
 
   function lookupLatestOneDayReturn(
+    code: string,
     list: { date: string; close: number }[],
     targetDate: string
   ): number | null {
     if (list.length < 2) return null;
+    const isUsSettled = useSettledUsAlignment && US_BENCHMARKS.has(code);
+    const cutoff = isUsSettled ? resolveUsCutoffDate(targetDate) : targetDate;
     let lastIdx = -1;
     for (let i = 0; i < list.length; i += 1) {
-      if (list[i].date <= targetDate) lastIdx = i;
+      const ok = isUsSettled ? list[i].date < cutoff : list[i].date <= cutoff;
+      if (ok) lastIdx = i;
       else break;
     }
     if (lastIdx < 1) return null;
+    if (isUsSettled) {
+      const expectedUsDate = resolveExpectedUsTradeDate(cutoff);
+      if (list[lastIdx].date < expectedUsDate) {
+        return 0;
+      }
+    }
     const prev = list[lastIdx - 1].close;
     const cur = list[lastIdx].close;
     if (prev <= 0) return null;
@@ -916,7 +1009,7 @@ export function buildComparisonSeries(params: {
     const benchmarkReturns: Record<string, { periodReturnPct: number; alphaPct: number }> = {};
     for (const code of params.selectedBenchmarks) {
       const list = benchSorted.get(code) || [];
-      const bRet = lookupLatestOneDayReturn(list, todayPoint.date);
+      const bRet = lookupLatestOneDayReturn(code, list, todayPoint.date);
       if (bRet != null) {
         baselinePoint[code] = 0;
         currentPoint[code] = bRet;
@@ -957,7 +1050,7 @@ export function buildComparisonSeries(params: {
   const benchBasePrice: Record<string, number> = {};
   for (const code of params.selectedBenchmarks) {
     const list = benchSorted.get(code) || [];
-    const base = lookupPriceOnOrBefore(list, baselineDate);
+    const base = lookupBenchmarkPrice(code, list, baselineDate);
     if (base && base > 0) benchBasePrice[code] = base;
   }
 
@@ -987,7 +1080,7 @@ export function buildComparisonSeries(params: {
     for (const code of params.selectedBenchmarks) {
       const base = benchBasePrice[code];
       const list = benchSorted.get(code) || [];
-      const cur = lookupPriceOnOrBefore(list, p.date);
+      const cur = lookupBenchmarkPrice(code, list, p.date);
       if (base && cur) {
         point[code] = isAnchor ? 0 : Number((((cur - base) / base) * 100).toFixed(2));
       }

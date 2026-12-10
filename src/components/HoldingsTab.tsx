@@ -1,9 +1,12 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import {
   Archive,
+  ArrowDown,
   ArrowDownCircle,
   ArrowLeftRight,
+  ArrowUp,
   ArrowUpCircle,
+  ArrowUpDown,
   Banknote,
   BookOpen,
   Edit3,
@@ -142,6 +145,32 @@ export function HoldingsTab({
     thesis: '',
   });
   const [search, setSearch] = useState('');
+  const [sortBy, setSortBy] = useState<
+    'marketValueCny' | 'dailyPnlCny' | 'changePct' | 'totalPnlCny' | 'totalPnlPct' | 'costBasisCny' | 'name'
+  >('marketValueCny');
+  const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
+  const [closedSortBy, setClosedSortBy] = useState<'lastTxDate' | 'investedCostCny' | 'totalPnlCny' | 'returnPct'>('lastTxDate');
+  const [closedSortDir, setClosedSortDir] = useState<'desc' | 'asc'>('desc');
+
+  function toggleSort(
+    key: 'marketValueCny' | 'dailyPnlCny' | 'changePct' | 'totalPnlCny' | 'totalPnlPct' | 'costBasisCny' | 'name'
+  ) {
+    if (sortBy === key) {
+      setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortBy(key);
+      setSortDir(key === 'name' ? 'asc' : 'desc');
+    }
+  }
+
+  function toggleClosedSort(key: 'lastTxDate' | 'investedCostCny' | 'totalPnlCny' | 'returnPct') {
+    if (closedSortBy === key) {
+      setClosedSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setClosedSortBy(key);
+      setClosedSortDir('desc');
+    }
+  }
   const [showImport, setShowImport] = useState(false);
 
   const [editOpen, setEditOpen] = useState(false);
@@ -212,7 +241,7 @@ export function HoldingsTab({
 
   const closedProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return reviewSummary.closedItems.filter((item) => {
+    const list = reviewSummary.closedItems.filter((item) => {
       if (!q) return true;
       return (
         item.name.toLowerCase().includes(q) ||
@@ -220,12 +249,19 @@ export function HoldingsTab({
         (PLATFORM_META[item.platform]?.label || '').toLowerCase().includes(q)
       );
     });
-  }, [reviewSummary.closedItems, search]);
+    const factor = closedSortDir === 'desc' ? -1 : 1;
+    return [...list].sort((a, b) => {
+      if (closedSortBy === 'lastTxDate') {
+        return (a.lastTxDate || '').localeCompare(b.lastTxDate || '') * factor;
+      }
+      return ((a[closedSortBy] || 0) - (b[closedSortBy] || 0)) * factor;
+    });
+  }, [reviewSummary.closedItems, search, closedSortBy, closedSortDir]);
 
   const filtered = useMemo(() => {
     if (platformFilter === 'closed') return [];
     const q = search.trim().toLowerCase();
-    return holdings.filter((h) => {
+    const list = holdings.filter((h) => {
       if (platformFilter === 'cash') {
         if (h.market !== 'CASH' && h.underlying_class !== 'CASH') return false;
       } else if (platformFilter === 'receivable') {
@@ -236,7 +272,14 @@ export function HoldingsTab({
       if (q && !h.symbol.toLowerCase().includes(q) && !h.name.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [holdings, platformFilter, search]);
+    const factor = sortDir === 'desc' ? -1 : 1;
+    return [...list].sort((a, b) => {
+      if (sortBy === 'name') {
+        return a.name.localeCompare(b.name, 'zh-CN') * factor;
+      }
+      return ((a[sortBy] || 0) - (b[sortBy] || 0)) * factor;
+    });
+  }, [holdings, platformFilter, search, sortBy, sortDir]);
 
   const cashCards = useMemo(() => {
     const owners: OwnerKey[] = scope === 'all' ? ['me', 'partner', 'joint'] : [scope];
@@ -757,14 +800,54 @@ export function HoldingsTab({
 
       <div className="rounded-2xl bg-white border border-slate-200/80 p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜代码 / 名称..."
-              className="pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 text-xs w-48 sm:w-64 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
-            />
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="搜代码 / 名称..."
+                className="pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 text-xs w-44 sm:w-56 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+              />
+            </div>
+            {platformFilter !== 'closed' && (
+              <div className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50/70 px-2 py-1 text-xs">
+                <span className="text-[11px] text-slate-500">排序:</span>
+                <select
+                  value={sortBy}
+                  onChange={(e) =>
+                    setSortBy(
+                      e.target.value as
+                        | 'marketValueCny'
+                        | 'dailyPnlCny'
+                        | 'changePct'
+                        | 'totalPnlCny'
+                        | 'totalPnlPct'
+                        | 'costBasisCny'
+                        | 'name'
+                    )
+                  }
+                  className="bg-transparent text-xs font-medium text-slate-700 focus:outline-none cursor-pointer"
+                >
+                  <option value="marketValueCny">市值 (CNY)</option>
+                  <option value="dailyPnlCny">今日盈亏 (¥)</option>
+                  <option value="changePct">今日涨跌幅 (%)</option>
+                  <option value="totalPnlCny">累计盈亏 (¥)</option>
+                  <option value="totalPnlPct">累计收益率 (%)</option>
+                  <option value="costBasisCny">持仓成本 (¥)</option>
+                  <option value="name">标的名称</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
+                  title={sortDir === 'desc' ? '当前降序，点击切换升序' : '当前升序，点击切换降序'}
+                  className="inline-flex items-center gap-0.5 rounded-lg px-1.5 py-0.5 hover:bg-white text-slate-600 cursor-pointer"
+                >
+                  {sortDir === 'desc' ? <ArrowDown className="w-3.5 h-3.5" /> : <ArrowUp className="w-3.5 h-3.5" />}
+                  <span className="text-[10px]">{sortDir === 'desc' ? '降序' : '升序'}</span>
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -871,12 +954,80 @@ export function HoldingsTab({
           <table className="w-full text-xs">
             <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
               <tr>
-                <th className="py-3 px-4 text-left font-medium">标的 / 平台</th>
-                <th className="py-3 px-3 text-right font-medium">最新价 / 净值</th>
-                <th className="py-3 px-3 text-right font-medium">持仓 / 成本</th>
-                <th className="py-3 px-3 text-right font-medium">市值 (CNY)</th>
-                <th className="py-3 px-3 text-right font-medium">今日盈亏</th>
-                <th className="py-3 px-3 text-right font-medium">累计盈亏</th>
+                <th className="py-3 px-4 text-left font-medium">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('name')}
+                    className={`inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer ${sortBy === 'name' ? 'text-slate-900 font-semibold' : ''}`}
+                  >
+                    <span>标的 / 平台</span>
+                    {sortBy === 'name' ? (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                  </button>
+                </th>
+                <th className="py-3 px-3 text-right font-medium">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('changePct')}
+                    title="按今日涨跌幅排序"
+                    className={`inline-flex items-center justify-end gap-1 hover:text-slate-900 cursor-pointer ${sortBy === 'changePct' ? 'text-slate-900 font-semibold' : ''}`}
+                  >
+                    <span>最新价 / 涨跌%</span>
+                    {sortBy === 'changePct' ? (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                  </button>
+                </th>
+                <th className="py-3 px-3 text-right font-medium">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('costBasisCny')}
+                    title="按持仓成本排序"
+                    className={`inline-flex items-center justify-end gap-1 hover:text-slate-900 cursor-pointer ${sortBy === 'costBasisCny' ? 'text-slate-900 font-semibold' : ''}`}
+                  >
+                    <span>持仓 / 成本</span>
+                    {sortBy === 'costBasisCny' ? (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                  </button>
+                </th>
+                <th className="py-3 px-3 text-right font-medium">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('marketValueCny')}
+                    className={`inline-flex items-center justify-end gap-1 hover:text-slate-900 cursor-pointer ${sortBy === 'marketValueCny' ? 'text-slate-900 font-semibold' : ''}`}
+                  >
+                    <span>市值 (CNY)</span>
+                    {sortBy === 'marketValueCny' ? (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                  </button>
+                </th>
+                <th className="py-3 px-3 text-right font-medium">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('dailyPnlCny')}
+                    className={`inline-flex items-center justify-end gap-1 hover:text-slate-900 cursor-pointer ${sortBy === 'dailyPnlCny' ? 'text-slate-900 font-semibold' : ''}`}
+                  >
+                    <span>今日盈亏</span>
+                    {sortBy === 'dailyPnlCny' ? (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                  </button>
+                </th>
+                <th className="py-3 px-3 text-right font-medium">
+                  <div className="inline-flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('totalPnlCny')}
+                      className={`inline-flex items-center gap-0.5 hover:text-slate-900 cursor-pointer ${sortBy === 'totalPnlCny' ? 'text-slate-900 font-semibold' : ''}`}
+                    >
+                      <span>累计盈亏</span>
+                      {sortBy === 'totalPnlCny' ? (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                    </button>
+                    <span className="text-slate-300">/</span>
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('totalPnlPct')}
+                      title="按累计收益率排序"
+                      className={`inline-flex items-center gap-0.5 hover:text-slate-900 cursor-pointer ${sortBy === 'totalPnlPct' ? 'text-slate-900 font-semibold' : ''}`}
+                    >
+                      <span>%</span>
+                      {sortBy === 'totalPnlPct' && (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />)}
+                    </button>
+                  </div>
+                </th>
                 <th className="py-3 px-4 text-right font-medium">操作</th>
               </tr>
             </thead>
@@ -1124,11 +1275,49 @@ export function HoldingsTab({
                 <thead className="bg-slate-50 text-slate-500 border-y border-slate-200/80">
                   <tr>
                     <th className="py-2.5 px-3 text-left font-medium">标的 / 平台</th>
-                    <th className="py-2.5 px-3 text-right font-medium">清仓日期</th>
+                    <th className="py-2.5 px-3 text-right font-medium">
+                      <button
+                        type="button"
+                        onClick={() => toggleClosedSort('lastTxDate')}
+                        className={`inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer ${closedSortBy === 'lastTxDate' ? 'text-slate-900 font-semibold' : ''}`}
+                      >
+                        <span>清仓日期</span>
+                        {closedSortBy === 'lastTxDate' ? (closedSortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                      </button>
+                    </th>
                     <th className="py-2.5 px-3 text-right font-medium">卖出份额 / 成本均价</th>
                     <th className="py-2.5 px-3 text-right font-medium">卖出均价</th>
-                    <th className="py-2.5 px-3 text-right font-medium">累计投入本金</th>
-                    <th className="py-2.5 px-3 text-right font-medium">已落袋盈亏 / 收益率</th>
+                    <th className="py-2.5 px-3 text-right font-medium">
+                      <button
+                        type="button"
+                        onClick={() => toggleClosedSort('investedCostCny')}
+                        className={`inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer ${closedSortBy === 'investedCostCny' ? 'text-slate-900 font-semibold' : ''}`}
+                      >
+                        <span>累计投入本金</span>
+                        {closedSortBy === 'investedCostCny' ? (closedSortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                      </button>
+                    </th>
+                    <th className="py-2.5 px-3 text-right font-medium">
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => toggleClosedSort('totalPnlCny')}
+                          className={`inline-flex items-center gap-0.5 hover:text-slate-900 cursor-pointer ${closedSortBy === 'totalPnlCny' ? 'text-slate-900 font-semibold' : ''}`}
+                        >
+                          <span>已落袋盈亏</span>
+                          {closedSortBy === 'totalPnlCny' ? (closedSortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                        </button>
+                        <span className="text-slate-300">/</span>
+                        <button
+                          type="button"
+                          onClick={() => toggleClosedSort('returnPct')}
+                          className={`inline-flex items-center gap-0.5 hover:text-slate-900 cursor-pointer ${closedSortBy === 'returnPct' ? 'text-slate-900 font-semibold' : ''}`}
+                        >
+                          <span>%</span>
+                          {closedSortBy === 'returnPct' && (closedSortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />)}
+                        </button>
+                      </div>
+                    </th>
                     <th className="py-2.5 px-3 text-right font-medium">操作</th>
                   </tr>
                 </thead>

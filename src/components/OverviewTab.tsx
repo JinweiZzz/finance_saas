@@ -45,6 +45,7 @@ import type {
   PortfolioSnapshot,
   ScopeKey,
   Transaction,
+  UsQuoteMode,
 } from '../types';
 import { BENCHMARK_META, BENCHMARK_ORDER, PLATFORM_META } from '../types';
 
@@ -65,6 +66,7 @@ interface OverviewTabProps {
   lastQuoteUpdatedAt?: string;
   onSelectSymbolNote: (symbol: string) => void;
   onOpenManualUpdate: (tab?: 'cloud' | 'prices' | 'snapshot') => void;
+  onChangeUsQuoteMode?: (mode: UsQuoteMode) => void;
   onTriggerSync?: () => void;
   syncing?: boolean;
   syncStatusText?: string | null;
@@ -97,6 +99,7 @@ export function OverviewTab({
   lastQuoteUpdatedAt,
   onSelectSymbolNote,
   onOpenManualUpdate,
+  onChangeUsQuoteMode,
   onTriggerSync,
   syncing,
   syncStatusText,
@@ -114,6 +117,7 @@ export function OverviewTab({
 
   const hide = prefs.hideAmounts;
   const scheme = prefs.colorScheme;
+  const usQuoteMode: UsQuoteMode = prefs.usQuoteMode === 'live' ? 'live' : 'settled';
 
   const ownerName = (key: 'me' | 'partner' | 'joint') => {
     if (key === 'me') return settings.me_label;
@@ -220,6 +224,7 @@ export function OverviewTab({
         selectedBenchmarks,
         startDate: effectiveRange.startDate,
         endDate: effectiveRange.endDate,
+        usQuoteMode,
         liveToday: {
           date: todayStr,
           totalValueCny: summary.totalValueCny,
@@ -240,6 +245,7 @@ export function OverviewTab({
       scope,
       selectedBenchmarks,
       effectiveRange,
+      usQuoteMode,
       todayStr,
       summary.totalValueCny,
       summary.totalCostCny,
@@ -304,10 +310,34 @@ export function OverviewTab({
         </div>
 
         <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-xs">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>今日预估盈亏</span>
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="truncate">今日预估盈亏</span>
+              {onChangeUsQuoteMode && (
+                <button
+                  type="button"
+                  onClick={() => onChangeUsQuoteMode(usQuoteMode === 'settled' ? 'live' : 'settled')}
+                  title={
+                    usQuoteMode === 'settled'
+                      ? '当前：结算美股（前日美股+今日A股）。点击切换到实时美股盘中价'
+                      : '当前：实时美股（含美股盘中/最新价）。点击切回结算美股口径'
+                  }
+                  className={`shrink-0 px-1.5 py-0.5 rounded-md text-[10px] font-medium transition cursor-pointer ${
+                    usQuoteMode === 'live'
+                      ? 'bg-sky-50 text-sky-700 border border-sky-200 hover:bg-sky-100'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {usQuoteMode === 'live' ? '实时美股' : '结算美股'}
+                </button>
+              )}
+            </div>
             <span
-              title="按投资资产昨收市值计算（不含现金与对外债权），含当日卖出/清仓较昨收盈亏"
+              title={
+                usQuoteMode === 'live'
+                  ? '口径：实时美股（美股最新/盘中价）+ 当日A股；分母为投资资产昨收市值（不含现金与对外债权），含当日卖出/清仓较昨收盈亏'
+                  : '口径：结算美股（前一交易日美股 + 当日A股，周一=周五美股+周一A股）；分母为投资资产昨收市值（不含现金与对外债权），含当日卖出/清仓较昨收盈亏'
+              }
               className={`px-2 py-0.5 rounded-full font-medium ${pnlBadgeClass(summary.dailyPnlCny, scheme)}`}
             >
               {formatPct(summary.dailyPnlPct)}
@@ -318,8 +348,8 @@ export function OverviewTab({
           </div>
           <div className="mt-2 text-xs text-slate-400 truncate">
             {Math.abs(summary.soldTodayDailyPnlCny) > 0.01
-              ? `含今日卖出/清仓较昨收 ${formatMoney(summary.soldTodayDailyPnlCny, 'CNY', { signed: true, hide })} · 分母不含现金债权`
-              : `按投资额 ${formatMoney(summary.investedValueCny, 'CNY', { hide, compact: true })} 计算（不含现金债权）`}
+              ? `含今日卖出/清仓较昨收 ${formatMoney(summary.soldTodayDailyPnlCny, 'CNY', { signed: true, hide })} · ${usQuoteMode === 'live' ? '含美股实时价' : '前日美股+今日A股'}`
+              : `${usQuoteMode === 'live' ? '实时美股+今日A股' : '前日美股+今日A股'} · 投资额 ${formatMoney(summary.investedValueCny, 'CNY', { hide, compact: true })}`}
           </div>
         </div>
 

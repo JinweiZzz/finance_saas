@@ -11,7 +11,7 @@ import {
   Settings,
 } from 'lucide-react';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
-import { buildFxMap, enrichHoldings, summarizePortfolio } from './lib/calculations';
+import { buildFxMap, enrichHoldings, resolveQuotesForUsMode, summarizePortfolio } from './lib/calculations';
 import {
   addCashFlow,
   addNoteComment,
@@ -34,7 +34,7 @@ import {
   upsertNote,
   type WorkspaceData,
 } from './lib/dataService';
-import type { LocalPreferences, ScopeKey } from './types';
+import type { LocalPreferences, ScopeKey, UsQuoteMode } from './types';
 import { LoginGate } from './components/LoginGate';
 import { OverviewTab } from './components/OverviewTab';
 import { HoldingsTab } from './components/HoldingsTab';
@@ -128,15 +128,35 @@ export default function App() {
     saveLocalPrefs(next);
   }, []);
 
+  const usQuoteMode: UsQuoteMode = prefs.usQuoteMode === 'live' ? 'live' : 'settled';
+
+  const settledQuotes = useMemo(
+    () => resolveQuotesForUsMode(data?.quotes || [], 'settled'),
+    [data?.quotes]
+  );
+
+  const effectiveQuotes = useMemo(
+    () => resolveQuotesForUsMode(data?.quotes || [], usQuoteMode),
+    [data?.quotes, usQuoteMode]
+  );
+
+  const handleChangeUsQuoteMode = useCallback(
+    (mode: UsQuoteMode) => {
+      if (mode === usQuoteMode) return;
+      handleUpdatePrefs({ ...prefs, usQuoteMode: mode });
+    },
+    [usQuoteMode, prefs, handleUpdatePrefs]
+  );
+
   const enrichedHoldings = useMemo(() => {
     if (!data) return [];
-    return enrichHoldings(data.holdings, data.quotes, data.fxRates, scope);
-  }, [data, scope]);
+    return enrichHoldings(data.holdings, effectiveQuotes, data.fxRates, scope);
+  }, [data, effectiveQuotes, scope]);
 
   const allEnrichedHoldings = useMemo(() => {
     if (!data) return [];
-    return enrichHoldings(data.holdings, data.quotes, data.fxRates, 'all');
-  }, [data]);
+    return enrichHoldings(data.holdings, effectiveQuotes, data.fxRates, 'all');
+  }, [data, effectiveQuotes]);
 
   const todayDateStr = useMemo(
     () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }),
@@ -150,11 +170,11 @@ export default function App() {
         data?.transactions || [],
         data?.fxRates || [],
         scope,
-        data?.quotes || [],
+        effectiveQuotes,
         todayDateStr,
         data?.holdings || []
       ),
-    [enrichedHoldings, data?.transactions, data?.fxRates, data?.quotes, data?.holdings, scope, todayDateStr]
+    [enrichedHoldings, data?.transactions, data?.fxRates, effectiveQuotes, data?.holdings, scope, todayDateStr]
   );
 
   const fxMap = useMemo(() => buildFxMap(data?.fxRates || []), [data?.fxRates]);
@@ -245,7 +265,7 @@ export default function App() {
     const todayStr = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
     await saveManualSnapshotNow(demoMode, {
       holdings: data.holdings,
-      quotes: data.quotes,
+      quotes: settledQuotes,
       fxRates: data.fxRates,
       snapshots: data.snapshots,
       cashFlows: data.cashFlows,
@@ -348,20 +368,50 @@ export default function App() {
 
           <div className="flex items-center gap-2">
             {(tab === 'overview' || tab === 'holdings' || tab === 'journal') && (
-              <div className="inline-flex rounded-xl bg-slate-100 p-0.5 text-[11px] font-medium">
-                {scopeOptions.map((opt) => (
+              <>
+                <div
+                  className="hidden sm:inline-flex rounded-xl bg-slate-100 p-0.5 text-[11px] font-medium"
+                  title="切换美股行情显示口径：结算美股=前一交易日美股+今日A股（与净值曲线一致）；实时美股=美股最新/盘中实时价"
+                >
                   <button
-                    key={opt.key}
                     type="button"
-                    onClick={() => setScope(opt.key)}
-                    className={`px-2 sm:px-2.5 py-1 rounded-lg transition cursor-pointer ${
-                      scope === opt.key ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-700'
+                    onClick={() => handleChangeUsQuoteMode('settled')}
+                    className={`px-2 py-1 rounded-lg transition cursor-pointer ${
+                      usQuoteMode === 'settled'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-700'
                     }`}
                   >
-                    {opt.label}
+                    结算美股
                   </button>
-                ))}
-              </div>
+                  <button
+                    type="button"
+                    onClick={() => handleChangeUsQuoteMode('live')}
+                    className={`px-2 py-1 rounded-lg transition cursor-pointer ${
+                      usQuoteMode === 'live'
+                        ? 'bg-sky-600 text-white shadow-xs'
+                        : 'text-slate-500 hover:text-slate-700'
+                    }`}
+                  >
+                    实时美股
+                  </button>
+                </div>
+
+                <div className="inline-flex rounded-xl bg-slate-100 p-0.5 text-[11px] font-medium">
+                  {scopeOptions.map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => setScope(opt.key)}
+                      className={`px-2 sm:px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                        scope === opt.key ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </>
             )}
 
             <button
@@ -408,7 +458,7 @@ export default function App() {
             snapshots={data.snapshots}
             benchmarks={data.benchmarks}
             allRawHoldings={data.holdings}
-            quotes={data.quotes}
+            quotes={effectiveQuotes}
             fxRates={data.fxRates}
             transactions={data.transactions}
             cashFlows={data.cashFlows}
@@ -422,6 +472,7 @@ export default function App() {
               setTab('journal');
             }}
             onOpenManualUpdate={openManualUpdate}
+            onChangeUsQuoteMode={handleChangeUsQuoteMode}
             onTriggerSync={prefs.syncRepo && prefs.syncToken ? () => void handleTriggerSync() : undefined}
             syncing={syncing}
             syncStatusText={syncStatusText}
@@ -434,7 +485,7 @@ export default function App() {
             holdings={enrichedHoldings}
             allEnrichedHoldings={allEnrichedHoldings}
             allRawHoldings={data.holdings}
-            quotes={data.quotes}
+            quotes={effectiveQuotes}
             fxRates={data.fxRates}
             transactions={data.transactions}
             cashFlows={data.cashFlows}
@@ -484,7 +535,7 @@ export default function App() {
             notes={data.notes}
             comments={data.comments}
             holdings={data.holdings}
-            quotes={data.quotes}
+            quotes={effectiveQuotes}
             fxRates={data.fxRates}
             transactions={data.transactions}
             scope={scope}
@@ -563,7 +614,7 @@ export default function App() {
             const todayStr = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
             await saveManualSnapshotNow(demoMode, {
               holdings: fresh.holdings,
-              quotes: fresh.quotes,
+              quotes: resolveQuotesForUsMode(fresh.quotes, 'settled'),
               fxRates: fresh.fxRates,
               snapshots: fresh.snapshots,
               cashFlows: fresh.cashFlows,
