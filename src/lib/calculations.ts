@@ -7,6 +7,7 @@ import type {
   FxRate,
   Holding,
   MarketQuote,
+  OwnerKey,
   PlatformKey,
   PortfolioSnapshot,
   ScopeKey,
@@ -1473,4 +1474,216 @@ export function buildProductReviewSummary(params: {
       overallReturnPct,
     },
   };
+}
+
+
+export interface PlatformInvestmentSummary {
+  platform: PlatformKey;
+  label: string;
+  short: string;
+  color: string;
+  holdingCount: number;
+  closedCount: number;
+  owners: OwnerKey[];
+  marketValueCny: number;
+  costBasisCny: number;
+  totalInvestedCostCny: number;
+  prevCloseValueCny: number;
+  dailyPnlCny: number;
+  dailyPnlPct: number;
+  unrealizedPnlCny: number;
+  realizedPnlCny: number;
+  totalPnlCny: number;
+  totalPnlPct: number;
+  weightPct: number;
+  holdingNames: string[];
+  holdingSymbols: string[];
+}
+
+/**
+ * Aggregates active & realized investment metrics per platform for the "全部平台" summary view.
+ * Strictly excludes cash reserves and personal receivables (债权/借出).
+ */
+export function buildPlatformInvestmentSummaries(params: {
+  enrichedHoldings: EnrichedHolding[];
+  allRawHoldings: Holding[];
+  quotes: MarketQuote[];
+  fxRates: FxRate[];
+  transactions: Transaction[];
+  scope: ScopeKey;
+  todayDate?: string;
+}): PlatformInvestmentSummary[] {
+  const fxMap = buildFxMap(params.fxRates);
+  const effectiveToday =
+    params.todayDate || new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+
+  const activeInvestments = params.enrichedHoldings.filter((h) => isInvestmentHolding(h));
+  const review = buildProductReviewSummary({
+    holdings: params.allRawHoldings,
+    quotes: params.quotes,
+    fxRates: params.fxRates,
+    transactions: params.transactions,
+    scope: params.scope,
+    includeCashAndReceivable: false,
+  });
+
+  const quoteBySymbol = new Map<string, MarketQuote>();
+  for (const q of params.quotes) {
+    quoteBySymbol.set(q.symbol.trim().toUpperCase(), q);
+  }
+  const holdingById = new Map<string, Holding>();
+  const holdingBySym = new Map<string, Holding>();
+  for (const h of params.allRawHoldings) {
+    holdingById.set(h.id, h);
+    holdingBySym.set(`${h.owner}::${h.platform}::${h.symbol.trim().toUpperCase()}`, h);
+  }
+
+  interface Acc {
+    holdingCount: number;
+    closedCount: number;
+    owners: Set<OwnerKey>;
+    marketValueCny: number;
+    costBasisCny: number;
+    activeDailyPnlCny: number;
+    soldTodayDailyPnlCny: number;
+    soldTodayPrevCloseCny: number;
+    unrealizedPnlCny: number;
+    realizedPnlCny: number;
+    reviewInvestedCostCny: number;
+    holdingNames: string[];
+    holdingSymbols: string[];
+  }
+
+  const accMap = new Map<PlatformKey, Acc>();
+  const getAcc = (p: PlatformKey): Acc => {
+    let acc = accMap.get(p);
+    if (!acc) {
+      acc = {
+        holdingCount: 0,
+        closedCount: 0,
+        owners: new Set<OwnerKey>(),
+        marketValueCny: 0,
+        costBasisCny: 0,
+        activeDailyPnlCny: 0,
+        soldTodayDailyPnlCny: 0,
+        soldTodayPrevCloseCny: 0,
+        unrealizedPnlCny: 0,
+        realizedPnlCny: 0,
+        reviewInvestedCostCny: 0,
+        holdingNames: [],
+        holdingSymbols: [],
+      };
+      accMap.set(p, acc);
+    }
+    return acc;
+  };
+
+  for (const h of activeInvestments) {
+    const pKey = (PLATFORM_META[h.platform] ? h.platform : 'other') as PlatformKey;
+    const acc = getAcc(pKey);
+    acc.holdingCount += 1;
+    acc.owners.add(h.owner);
+    acc.marketValueCny += h.marketValueCny;
+    acc.costBasisCny += h.costBasisCny;
+    acc.activeDailyPnlCny += h.dailyPnlCny;
+    acc.unrealizedPnlCny += h.totalPnlCny;
+    acc.holdingNames.push(h.name);
+    acc.holdingSymbols.push(h.symbol);
+  }
+
+  // Merge realized PnL & invested cost (including closed investment products, excluding cash/receivable)
+  for (const item of review.items) {
+    const pKey = (PLATFORM_META[item.platform] ? item.platform : 'other') as PlatformKey;
+    const acc = accMap.get(pKey);
+    if (!acc && item.status === 'closed' && Math.abs(item.realizedPnlCny) < 1e-6) {
+      continue;
+    }
+    const target = acc || getAcc(pKey);
+    target.owners.add(item.owner);
+    target.realizedPnlCny += item.realizedPnlCny;
+    target.reviewInvestedCostCny += item.investedCostCny;
+    if (item.status === 'closed') {
+      target.closedCount += 1;
+    }
+  }
+
+  // Include same-day sell/liquidation intraday PnL vs prev_close per platform
+  for (const tx of params.transactions) {
+    if (params.scope !== 'all' && tx.owner !== params.scope) continue;
+    if (tx.tx_type !== 'sell' || tx.tx_date !== effectiveToday) continue;
+    const matchedH =
+      (tx.holding_id ? holdingById.get(tx.holding_id) : undefined) ||
+      holdingBySym.get(`${tx.owner}::${tx.platform}::${tx.symbol.trim().toUpperCase()}`);
+    if (matchedH && !isInvestmentHolding(matchedH)) continue;
+
+    const soldShares = Math.max(0, Number(tx.shares) || 0);
+    const sellPrice = Number(tx.price) || 0;
+    if (soldShares <= 0 || sellPrice <= 0) continue;
+
+    const pKey = (PLATFORM_META[tx.platform] ? tx.platform : 'other') as PlatformKey;
+    const acc = getAcc(pKey);
+    const symUpper = tx.symbol.trim().toUpperCase();
+    const qSymUpper = (matchedH?.quote_symbol || symUpper).trim().toUpperCase();
+    const quote = quoteBySymbol.get(symUpper) || quoteBySymbol.get(qSymUpper);
+    const prevClose =
+      quote && quote.prev_close != null && Number(quote.prev_close) > 0
+        ? Number(quote.prev_close)
+        : quote && quote.price != null && Number(quote.price) > 0
+          ? Number(quote.price)
+          : matchedH && Number(matchedH.avg_cost) > 0
+            ? Number(matchedH.avg_cost)
+            : sellPrice;
+
+    const txFx = getFxToCny(tx.currency, fxMap);
+    const fee = Math.max(0, Number(tx.fee) || 0);
+    acc.soldTodayDailyPnlCny += ((sellPrice - prevClose) * soldShares - fee) * txFx;
+    acc.soldTodayPrevCloseCny += soldShares * prevClose * txFx;
+  }
+
+  const totalInvestedValue = Array.from(accMap.values()).reduce(
+    (sum, acc) => sum + acc.marketValueCny,
+    0
+  );
+
+  const ownerOrder: Record<OwnerKey, number> = { me: 0, partner: 1, joint: 2 };
+  const rows: PlatformInvestmentSummary[] = [];
+  for (const [pKey, acc] of accMap.entries()) {
+    if (acc.holdingCount === 0 && acc.closedCount === 0) continue;
+    const meta = PLATFORM_META[pKey] || PLATFORM_META.other;
+    const dailyPnlCny = acc.activeDailyPnlCny + acc.soldTodayDailyPnlCny;
+    const prevValueCny = (acc.marketValueCny - acc.activeDailyPnlCny) + acc.soldTodayPrevCloseCny;
+    const dailyPnlPct = prevValueCny > 0 ? (dailyPnlCny / prevValueCny) * 100 : 0;
+    const totalPnlCny = acc.unrealizedPnlCny + acc.realizedPnlCny;
+    const totalInvestedCostCny =
+      acc.reviewInvestedCostCny > 0 ? acc.reviewInvestedCostCny : acc.costBasisCny;
+    const totalPnlPct =
+      totalInvestedCostCny > 0 ? (totalPnlCny / totalInvestedCostCny) * 100 : 0;
+    const weightPct =
+      totalInvestedValue > 0 ? (acc.marketValueCny / totalInvestedValue) * 100 : 0;
+
+    rows.push({
+      platform: pKey,
+      label: meta.label,
+      short: meta.short,
+      color: meta.color,
+      holdingCount: acc.holdingCount,
+      closedCount: acc.closedCount,
+      owners: Array.from(acc.owners).sort((a, b) => ownerOrder[a] - ownerOrder[b]),
+      marketValueCny: acc.marketValueCny,
+      costBasisCny: acc.costBasisCny,
+      totalInvestedCostCny,
+      prevCloseValueCny: prevValueCny,
+      dailyPnlCny,
+      dailyPnlPct,
+      unrealizedPnlCny: acc.unrealizedPnlCny,
+      realizedPnlCny: acc.realizedPnlCny,
+      totalPnlCny,
+      totalPnlPct,
+      weightPct,
+      holdingNames: acc.holdingNames,
+      holdingSymbols: acc.holdingSymbols,
+    });
+  }
+
+  return rows.sort((a, b) => b.marketValueCny - a.marketValueCny || Math.abs(b.totalPnlCny) - Math.abs(a.totalPnlCny));
 }

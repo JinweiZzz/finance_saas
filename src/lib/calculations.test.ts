@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildComparisonSeries,
+  buildPlatformInvestmentSummaries,
   buildProductReviewSummary,
   computeRealizedPnlCny,
   computeLiveUnitNav,
@@ -854,5 +855,140 @@ describe('Settled vs Live US quote mode toggle', () => {
       liveToday,
     });
     expect(liveComp.benchmarkReturns.SP500.periodReturnPct).toBeCloseTo(-5, 2);
+  });
+});
+
+describe('Platform-level investment summary for 全部平台 view', () => {
+  it('aggregates total investment metrics per platform and strictly excludes receivables and cash', () => {
+    const holdings: Holding[] = [
+      {
+        id: 'h1',
+        owner: 'me',
+        platform: 'schwab',
+        symbol: 'QQQ',
+        name: '纳指100 ETF',
+        market: 'US_ETF',
+        underlying_class: 'US_EQUITY',
+        currency: 'USD',
+        shares: 10,
+        avg_cost: 400,
+        tags: [],
+        is_active: true,
+      },
+      {
+        id: 'h2',
+        owner: 'me',
+        platform: 'schwab',
+        symbol: 'GOOGL',
+        name: 'Alphabet',
+        market: 'US_STOCK',
+        underlying_class: 'US_EQUITY',
+        currency: 'USD',
+        shares: 10,
+        avg_cost: 200,
+        tags: [],
+        is_active: true,
+      },
+      {
+        id: 'h3',
+        owner: 'me',
+        platform: 'schwab',
+        symbol: 'CASH_USD',
+        name: '美元现金',
+        market: 'CASH',
+        underlying_class: 'CASH',
+        currency: 'USD',
+        shares: 5000,
+        avg_cost: 1,
+        manual_price: 1,
+        tags: ['现金储备'],
+        is_active: true,
+      },
+      {
+        id: 'h4',
+        owner: 'me',
+        platform: 'other',
+        symbol: 'LOAN_ME_001',
+        name: '借给朋友周转',
+        market: 'FIXED',
+        underlying_class: 'OTHER',
+        currency: 'CNY',
+        shares: 80000,
+        avg_cost: 1,
+        manual_price: 1,
+        tags: ['债权', 'receivable'],
+        is_active: true,
+      },
+      {
+        id: 'h5',
+        owner: 'partner',
+        platform: 'alipay',
+        symbol: '004103',
+        name: '稳悦债券C',
+        market: 'FIXED',
+        underlying_class: 'BOND_FIXED',
+        currency: 'CNY',
+        shares: 10000,
+        avg_cost: 1.15,
+        tags: [],
+        is_active: true,
+      },
+    ];
+    const quotes: MarketQuote[] = [
+      { symbol: 'QQQ', market: 'US_ETF', price: 450, prev_close: 440, change_pct: 2.27, currency: 'USD', is_estimated: false, source: 'tencent_us_aligned' },
+      { symbol: 'GOOGL', market: 'US_STOCK', price: 210, prev_close: 200, change_pct: 5.0, currency: 'USD', is_estimated: false, source: 'tencent_us_aligned' },
+      { symbol: '004103', market: 'FIXED', price: 1.2, prev_close: 1.19, change_pct: 0.84, currency: 'CNY', is_estimated: false, source: 'eastmoney_fundmob' },
+    ];
+    const fxRates: FxRate[] = [
+      { pair: 'CNY_CNY', rate: 1 },
+      { pair: 'USD_CNY', rate: 7.0 },
+    ];
+    const txs: Transaction[] = [
+      {
+        id: 'tx-closed',
+        owner: 'me',
+        platform: 'schwab',
+        symbol: 'NVDS',
+        name: 'NVDS',
+        tx_type: 'sell',
+        tx_date: '2026-12-01',
+        shares: 100,
+        price: 12,
+        fee: 0,
+        currency: 'USD',
+        realized_pnl_cny: 1400,
+      },
+    ];
+
+    const enriched = enrichHoldings(holdings, quotes, fxRates, 'all');
+    const summaries = buildPlatformInvestmentSummaries({
+      enrichedHoldings: enriched,
+      allRawHoldings: holdings,
+      quotes,
+      fxRates,
+      transactions: txs,
+      scope: 'all',
+      todayDate: '2026-12-10',
+    });
+
+    // Only schwab and alipay should appear; 'other' (receivable) and CASH_USD must be excluded!
+    expect(summaries.map((s) => s.platform)).toEqual(['schwab', 'alipay']);
+
+    const schwab = summaries.find((s) => s.platform === 'schwab')!;
+    expect(schwab.holdingCount).toBe(2);
+    expect(schwab.closedCount).toBe(1);
+    // QQQ: 10*450*7 = 31500, GOOGL: 10*210*7 = 14700 -> 46200 (excludes 5000 USD cash)
+    expect(schwab.marketValueCny).toBeCloseTo(46200, 2);
+    // Cost: (4000 + 2000) * 7 = 42000
+    expect(schwab.costBasisCny).toBeCloseTo(42000, 2);
+    // Daily PnL: (10*10 + 10*10) * 7 = 1400
+    expect(schwab.dailyPnlCny).toBeCloseTo(1400, 2);
+    // Total PnL: unrealized 4200 + realized 1400 = 5600
+    expect(schwab.totalPnlCny).toBeCloseTo(5600, 2);
+
+    const alipay = summaries.find((s) => s.platform === 'alipay')!;
+    expect(alipay.holdingCount).toBe(1);
+    expect(alipay.marketValueCny).toBeCloseTo(12000, 2);
+    expect(alipay.dailyPnlCny).toBeCloseTo(100, 2);
   });
 });

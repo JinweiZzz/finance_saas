@@ -9,6 +9,7 @@ import {
   ArrowUpDown,
   Banknote,
   BookOpen,
+  ChevronRight,
   Edit3,
   HandCoins,
   Plus,
@@ -21,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  buildPlatformInvestmentSummaries,
   buildProductReviewSummary,
   formatMoney,
   formatPct,
@@ -258,16 +260,84 @@ export function HoldingsTab({
     });
   }, [reviewSummary.closedItems, search, closedSortBy, closedSortDir]);
 
+  const todayDateStr = useMemo(
+    () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }),
+    []
+  );
+
+  const platformSummaries = useMemo(() => {
+    const raw = buildPlatformInvestmentSummaries({
+      enrichedHoldings: holdings,
+      allRawHoldings,
+      quotes,
+      fxRates,
+      transactions,
+      scope,
+      todayDate: todayDateStr,
+    });
+    const q = search.trim().toLowerCase();
+    const list = raw.filter((row) => {
+      if (!q) return true;
+      return (
+        row.label.toLowerCase().includes(q) ||
+        row.short.toLowerCase().includes(q) ||
+        row.platform.toLowerCase().includes(q) ||
+        row.holdingNames.some((n) => n.toLowerCase().includes(q)) ||
+        row.holdingSymbols.some((s) => s.toLowerCase().includes(q))
+      );
+    });
+    const factor = sortDir === 'desc' ? -1 : 1;
+    return [...list].sort((a, b) => {
+      if (sortBy === 'name') {
+        return a.label.localeCompare(b.label, 'zh-CN') * factor;
+      }
+      if (sortBy === 'changePct') {
+        return ((a.dailyPnlPct || 0) - (b.dailyPnlPct || 0)) * factor;
+      }
+      return ((a[sortBy] || 0) - (b[sortBy] || 0)) * factor;
+    });
+  }, [holdings, allRawHoldings, quotes, fxRates, transactions, scope, todayDateStr, search, sortBy, sortDir]);
+
+  const platformGrandTotal = useMemo(() => {
+    const holdingCount = platformSummaries.reduce((sum, r) => sum + r.holdingCount, 0);
+    const closedCount = platformSummaries.reduce((sum, r) => sum + r.closedCount, 0);
+    const marketValueCny = platformSummaries.reduce((sum, r) => sum + r.marketValueCny, 0);
+    const costBasisCny = platformSummaries.reduce((sum, r) => sum + r.costBasisCny, 0);
+    const totalInvestedCostCny = platformSummaries.reduce((sum, r) => sum + r.totalInvestedCostCny, 0);
+    const dailyPnlCny = platformSummaries.reduce((sum, r) => sum + r.dailyPnlCny, 0);
+    const unrealizedPnlCny = platformSummaries.reduce((sum, r) => sum + r.unrealizedPnlCny, 0);
+    const realizedPnlCny = platformSummaries.reduce((sum, r) => sum + r.realizedPnlCny, 0);
+    const totalPnlCny = unrealizedPnlCny + realizedPnlCny;
+    const prevValueCny = platformSummaries.reduce((sum, r) => sum + r.prevCloseValueCny, 0);
+    const dailyPnlPct = prevValueCny > 0 ? (dailyPnlCny / prevValueCny) * 100 : 0;
+    const totalPnlPct = totalInvestedCostCny > 0 ? (totalPnlCny / totalInvestedCostCny) * 100 : 0;
+    return {
+      platformCount: platformSummaries.length,
+      holdingCount,
+      closedCount,
+      marketValueCny,
+      costBasisCny,
+      totalInvestedCostCny,
+      dailyPnlCny,
+      dailyPnlPct,
+      unrealizedPnlCny,
+      realizedPnlCny,
+      totalPnlCny,
+      totalPnlPct,
+    };
+  }, [platformSummaries]);
+
   const filtered = useMemo(() => {
-    if (platformFilter === 'closed') return [];
+    if (platformFilter === 'closed' || platformFilter === 'all') return [];
     const q = search.trim().toLowerCase();
     const list = holdings.filter((h) => {
       if (platformFilter === 'cash') {
         if (h.market !== 'CASH' && h.underlying_class !== 'CASH') return false;
       } else if (platformFilter === 'receivable') {
         if (!isReceivableHolding(h)) return false;
-      } else if (platformFilter !== 'all' && h.platform !== platformFilter) {
-        return false;
+      } else {
+        if (isReceivableHolding(h)) return false;
+        if (h.platform !== platformFilter) return false;
       }
       if (q && !h.symbol.toLowerCase().includes(q) && !h.name.toLowerCase().includes(q)) return false;
       return true;
@@ -806,7 +876,7 @@ export function HoldingsTab({
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜代码 / 名称..."
+                placeholder={platformFilter === 'all' ? '搜平台 / 标的...' : '搜代码 / 名称...'}
                 className="pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 text-xs w-44 sm:w-56 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
               />
             </div>
@@ -835,7 +905,7 @@ export function HoldingsTab({
                   <option value="totalPnlCny">累计盈亏 (¥)</option>
                   <option value="totalPnlPct">累计收益率 (%)</option>
                   <option value="costBasisCny">持仓成本 (¥)</option>
-                  <option value="name">标的名称</option>
+                  <option value="name">{platformFilter === 'all' ? '平台名称' : '标的名称'}</option>
                 </select>
                 <button
                   type="button"
@@ -898,7 +968,9 @@ export function HoldingsTab({
           >
             全部平台
           </button>
-          {PLATFORM_ORDER.filter((p) => p !== 'other').map((p) => (
+          {PLATFORM_ORDER.filter(
+            (p) => p !== 'other' || platformFilter === 'other' || platformSummaries.some((row) => row.platform === 'other')
+          ).map((p) => (
             <button
               key={p}
               type="button"
@@ -948,7 +1020,238 @@ export function HoldingsTab({
         </div>
       </div>
 
-      {platformFilter !== 'closed' && (
+      {platformFilter === 'all' && (
+      <div className="rounded-2xl bg-white border border-slate-200/80 overflow-hidden shadow-xs">
+        <div className="px-4 py-2.5 bg-slate-50/70 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+          <span>
+            按平台汇总总投资数据（不含现金与对外债权）；点击任意平台行可展开查看该平台下的产品明细
+          </span>
+          <span className="font-medium text-slate-700">
+            共 {platformGrandTotal.platformCount} 个平台 · {platformGrandTotal.holdingCount} 只在持标的
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+              <tr>
+                <th className="py-3 px-4 text-left font-medium">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('name')}
+                    className={`inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer ${sortBy === 'name' ? 'text-slate-900 font-semibold' : ''}`}
+                  >
+                    <span>投资平台</span>
+                    {sortBy === 'name' ? (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                  </button>
+                </th>
+                <th className="py-3 px-3 text-right font-medium">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('costBasisCny')}
+                    className={`inline-flex items-center justify-end gap-1 hover:text-slate-900 cursor-pointer ${sortBy === 'costBasisCny' ? 'text-slate-900 font-semibold' : ''}`}
+                  >
+                    <span>在持成本 (CNY)</span>
+                    {sortBy === 'costBasisCny' ? (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                  </button>
+                </th>
+                <th className="py-3 px-3 text-right font-medium">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('marketValueCny')}
+                    className={`inline-flex items-center justify-end gap-1 hover:text-slate-900 cursor-pointer ${sortBy === 'marketValueCny' ? 'text-slate-900 font-semibold' : ''}`}
+                  >
+                    <span>当前市值 (CNY) / 占比</span>
+                    {sortBy === 'marketValueCny' ? (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                  </button>
+                </th>
+                <th className="py-3 px-3 text-right font-medium">
+                  <div className="inline-flex items-center justify-end gap-1">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('dailyPnlCny')}
+                      className={`inline-flex items-center gap-0.5 hover:text-slate-900 cursor-pointer ${sortBy === 'dailyPnlCny' ? 'text-slate-900 font-semibold' : ''}`}
+                    >
+                      <span>今日盈亏</span>
+                      {sortBy === 'dailyPnlCny' ? (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                    </button>
+                    <span className="text-slate-300">/</span>
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('changePct')}
+                      title="按平台今日涨跌幅排序"
+                      className={`inline-flex items-center gap-0.5 hover:text-slate-900 cursor-pointer ${sortBy === 'changePct' ? 'text-slate-900 font-semibold' : ''}`}
+                    >
+                      <span>%</span>
+                      {sortBy === 'changePct' && (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />)}
+                    </button>
+                  </div>
+                </th>
+                <th className="py-3 px-3 text-right font-medium">
+                  <div className="inline-flex items-center justify-end gap-1">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('totalPnlCny')}
+                      className={`inline-flex items-center gap-0.5 hover:text-slate-900 cursor-pointer ${sortBy === 'totalPnlCny' ? 'text-slate-900 font-semibold' : ''}`}
+                    >
+                      <span>累计盈亏</span>
+                      {sortBy === 'totalPnlCny' ? (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                    </button>
+                    <span className="text-slate-300">/</span>
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('totalPnlPct')}
+                      title="按平台累计收益率排序"
+                      className={`inline-flex items-center gap-0.5 hover:text-slate-900 cursor-pointer ${sortBy === 'totalPnlPct' ? 'text-slate-900 font-semibold' : ''}`}
+                    >
+                      <span>%</span>
+                      {sortBy === 'totalPnlPct' && (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />)}
+                    </button>
+                  </div>
+                </th>
+                <th className="py-3 px-4 text-right font-medium">明细</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {platformSummaries.map((row) => (
+                <tr
+                  key={row.platform}
+                  onClick={() => setPlatformFilter(row.platform)}
+                  className="hover:bg-slate-50/80 transition cursor-pointer group"
+                >
+                  <td className="py-3.5 px-4">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: row.color }}
+                      />
+                      <span className="font-semibold text-slate-900 text-sm">{row.label}</span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">
+                        {row.holdingCount} 只在持
+                      </span>
+                      {row.closedCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-700">
+                          含 {row.closedCount} 只已清仓
+                        </span>
+                      )}
+                      {row.owners.map((ow) => (
+                        <span key={ow} className="px-1.5 py-0.5 rounded bg-slate-100/80 text-slate-500">
+                          {ownerLabel(ow)}
+                        </span>
+                      ))}
+                    </div>
+                  </td>
+
+                  <td className="py-3.5 px-3 text-right whitespace-nowrap">
+                    <div className="font-medium text-slate-800">
+                      {formatMoney(row.costBasisCny, 'CNY', { hide })}
+                    </div>
+                    {row.totalInvestedCostCny > row.costBasisCny + 1 && (
+                      <div className="text-[11px] text-slate-400">
+                        含清仓投入 {formatMoney(row.totalInvestedCostCny, 'CNY', { hide, compact: true })}
+                      </div>
+                    )}
+                  </td>
+
+                  <td className="py-3.5 px-3 text-right whitespace-nowrap">
+                    <div className="font-semibold text-slate-900">
+                      {formatMoney(row.marketValueCny, 'CNY', { hide })}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      占投资 {row.weightPct.toFixed(1)}%
+                    </div>
+                  </td>
+
+                  <td className="py-3.5 px-3 text-right whitespace-nowrap">
+                    <div className={`font-medium ${pnlColorClass(row.dailyPnlCny, scheme)}`}>
+                      {formatMoney(row.dailyPnlCny, 'CNY', { signed: true, hide })}
+                    </div>
+                    <div className={`text-[11px] ${pnlColorClass(row.dailyPnlPct, scheme)}`}>
+                      {formatPct(row.dailyPnlPct)}
+                    </div>
+                  </td>
+
+                  <td className="py-3.5 px-3 text-right whitespace-nowrap">
+                    <div className={`font-semibold ${pnlColorClass(row.totalPnlCny, scheme)}`}>
+                      {formatMoney(row.totalPnlCny, 'CNY', { signed: true, hide })}
+                    </div>
+                    <div className={`text-[11px] ${pnlColorClass(row.totalPnlPct, scheme)}`}>
+                      {formatPct(row.totalPnlPct)}
+                      {Math.abs(row.realizedPnlCny) > 0.01 && (
+                        <span className="ml-1 text-slate-400">
+                          (含落袋 {formatMoney(row.realizedPnlCny, 'CNY', { signed: true, hide, compact: true })})
+                        </span>
+                      )}
+                    </div>
+                  </td>
+
+                  <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPlatformFilter(row.platform);
+                      }}
+                      className="inline-flex items-center gap-0.5 px-2.5 py-1 rounded-lg bg-slate-100 group-hover:bg-slate-900 group-hover:text-white text-slate-600 text-[11px] font-medium transition cursor-pointer"
+                    >
+                      <span>看产品</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {platformSummaries.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="py-10 text-center text-slate-400">
+                    当前筛选条件下暂无投资平台数据（现金与对外债权请在上方或对应标签页查看）
+                  </td>
+                </tr>
+              )}
+            </tbody>
+            {platformSummaries.length > 0 && (
+              <tfoot className="bg-slate-50/90 border-t border-slate-200 font-semibold text-slate-900">
+                <tr>
+                  <td className="py-3 px-4">
+                    <div>合计（纯投资，不含现金与债权）</div>
+                    <div className="text-[11px] font-normal text-slate-500">
+                      {platformGrandTotal.platformCount} 个平台 · {platformGrandTotal.holdingCount} 只在持
+                      {platformGrandTotal.closedCount > 0 ? ` · ${platformGrandTotal.closedCount} 只已清仓` : ''}
+                    </div>
+                  </td>
+                  <td className="py-3 px-3 text-right whitespace-nowrap">
+                    <div>{formatMoney(platformGrandTotal.costBasisCny, 'CNY', { hide })}</div>
+                  </td>
+                  <td className="py-3 px-3 text-right whitespace-nowrap">
+                    <div>{formatMoney(platformGrandTotal.marketValueCny, 'CNY', { hide })}</div>
+                    <div className="text-[11px] font-normal text-slate-400">100.0%</div>
+                  </td>
+                  <td className="py-3 px-3 text-right whitespace-nowrap">
+                    <div className={pnlColorClass(platformGrandTotal.dailyPnlCny, scheme)}>
+                      {formatMoney(platformGrandTotal.dailyPnlCny, 'CNY', { signed: true, hide })}
+                    </div>
+                    <div className={`text-[11px] font-normal ${pnlColorClass(platformGrandTotal.dailyPnlPct, scheme)}`}>
+                      {formatPct(platformGrandTotal.dailyPnlPct)}
+                    </div>
+                  </td>
+                  <td className="py-3 px-3 text-right whitespace-nowrap">
+                    <div className={pnlColorClass(platformGrandTotal.totalPnlCny, scheme)}>
+                      {formatMoney(platformGrandTotal.totalPnlCny, 'CNY', { signed: true, hide })}
+                    </div>
+                    <div className={`text-[11px] font-normal ${pnlColorClass(platformGrandTotal.totalPnlPct, scheme)}`}>
+                      {formatPct(platformGrandTotal.totalPnlPct)}
+                    </div>
+                  </td>
+                  <td className="py-3 px-4" />
+                </tr>
+              </tfoot>
+            )}
+          </table>
+        </div>
+      </div>
+      )}
+
+      {platformFilter !== 'closed' && platformFilter !== 'all' && (
       <div className="rounded-2xl bg-white border border-slate-200/80 overflow-hidden shadow-xs">
         <div className="overflow-x-auto">
           <table className="w-full text-xs">
