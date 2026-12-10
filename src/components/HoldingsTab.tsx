@@ -28,6 +28,7 @@ import {
   formatPct,
   isReceivableHolding,
   pnlColorClass,
+  resolveFundNavDisplayWindow,
 } from '../lib/calculations';
 import type {
   AppSettings,
@@ -260,10 +261,11 @@ export function HoldingsTab({
     });
   }, [reviewSummary.closedItems, search, closedSortBy, closedSortDir]);
 
-  const todayDateStr = useMemo(
-    () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }),
-    []
-  );
+  const navWindow = useMemo(() => resolveFundNavDisplayWindow(), []);
+  const todayDateStr = navWindow.displayTradingDate;
+  const displayDateShort = navWindow.displayTradingDate.slice(5);
+  const expectedNavShort = navWindow.expectedNavDate.slice(5);
+  const dailyHeaderLabel = navWindow.isWeekend ? `周五盈亏 (${displayDateShort})` : '今日盈亏';
 
   const platformSummaries = useMemo(() => {
     const raw = buildPlatformInvestmentSummaries({
@@ -311,6 +313,11 @@ export function HoldingsTab({
     const prevValueCny = platformSummaries.reduce((sum, r) => sum + r.prevCloseValueCny, 0);
     const dailyPnlPct = prevValueCny > 0 ? (dailyPnlCny / prevValueCny) * 100 : 0;
     const totalPnlPct = totalInvestedCostCny > 0 ? (totalPnlCny / totalInvestedCostCny) * 100 : 0;
+    const pendingNavCount = platformSummaries.reduce((sum, r) => sum + r.pendingNavCount, 0);
+    const allNavPending =
+      platformSummaries.length > 0 &&
+      holdingCount > 0 &&
+      platformSummaries.every((r) => r.allNavPending);
     return {
       platformCount: platformSummaries.length,
       holdingCount,
@@ -324,6 +331,8 @@ export function HoldingsTab({
       realizedPnlCny,
       totalPnlCny,
       totalPnlPct,
+      pendingNavCount,
+      allNavPending,
     };
   }, [platformSummaries]);
 
@@ -1025,6 +1034,11 @@ export function HoldingsTab({
         <div className="px-4 py-2.5 bg-slate-50/70 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
           <span>
             按平台汇总总投资数据（不含现金与对外债权）；点击任意平台行可展开查看该平台下的产品明细
+            {navWindow.isWeekend
+              ? ` · 周末显示周五 (${displayDateShort}) 净值与盈亏`
+              : navWindow.isEveningOfficialMode
+                ? ` · 18:00后显示当日 (${expectedNavShort}) 净值，未出显示 --`
+                : ''}
           </span>
           <span className="font-medium text-slate-700">
             共 {platformGrandTotal.platformCount} 个平台 · {platformGrandTotal.holdingCount} 只在持标的
@@ -1071,7 +1085,7 @@ export function HoldingsTab({
                       onClick={() => toggleSort('dailyPnlCny')}
                       className={`inline-flex items-center gap-0.5 hover:text-slate-900 cursor-pointer ${sortBy === 'dailyPnlCny' ? 'text-slate-900 font-semibold' : ''}`}
                     >
-                      <span>今日盈亏</span>
+                      <span>{dailyHeaderLabel}</span>
                       {sortBy === 'dailyPnlCny' ? (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
                     </button>
                     <span className="text-slate-300">/</span>
@@ -1164,12 +1178,24 @@ export function HoldingsTab({
                   </td>
 
                   <td className="py-3.5 px-3 text-right whitespace-nowrap">
-                    <div className={`font-medium ${pnlColorClass(row.dailyPnlCny, scheme)}`}>
-                      {formatMoney(row.dailyPnlCny, 'CNY', { signed: true, hide })}
-                    </div>
-                    <div className={`text-[11px] ${pnlColorClass(row.dailyPnlPct, scheme)}`}>
-                      {formatPct(row.dailyPnlPct)}
-                    </div>
+                    {row.allNavPending ? (
+                      <>
+                        <div className="font-medium text-slate-400">--</div>
+                        <div className="text-[11px] text-amber-600">待出 {expectedNavShort} 净值</div>
+                      </>
+                    ) : (
+                      <>
+                        <div className={`font-medium ${pnlColorClass(row.dailyPnlCny, scheme)}`}>
+                          {formatMoney(row.dailyPnlCny, 'CNY', { signed: true, hide })}
+                        </div>
+                        <div className={`text-[11px] ${pnlColorClass(row.dailyPnlPct, scheme)}`}>
+                          {formatPct(row.dailyPnlPct)}
+                          {row.pendingNavCount > 0 && (
+                            <span className="ml-1 text-amber-600">({row.pendingNavCount}只待出)</span>
+                          )}
+                        </div>
+                      </>
+                    )}
                   </td>
 
                   <td className="py-3.5 px-3 text-right whitespace-nowrap">
@@ -1227,12 +1253,28 @@ export function HoldingsTab({
                     <div className="text-[11px] font-normal text-slate-400">100.0%</div>
                   </td>
                   <td className="py-3 px-3 text-right whitespace-nowrap">
-                    <div className={pnlColorClass(platformGrandTotal.dailyPnlCny, scheme)}>
-                      {formatMoney(platformGrandTotal.dailyPnlCny, 'CNY', { signed: true, hide })}
-                    </div>
-                    <div className={`text-[11px] font-normal ${pnlColorClass(platformGrandTotal.dailyPnlPct, scheme)}`}>
-                      {formatPct(platformGrandTotal.dailyPnlPct)}
-                    </div>
+                    {platformGrandTotal.allNavPending ? (
+                      <>
+                        <div className="text-slate-400">--</div>
+                        <div className="text-[11px] font-normal text-amber-600">
+                          待出 {expectedNavShort} 净值
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className={pnlColorClass(platformGrandTotal.dailyPnlCny, scheme)}>
+                          {formatMoney(platformGrandTotal.dailyPnlCny, 'CNY', { signed: true, hide })}
+                        </div>
+                        <div className={`text-[11px] font-normal ${pnlColorClass(platformGrandTotal.dailyPnlPct, scheme)}`}>
+                          {formatPct(platformGrandTotal.dailyPnlPct)}
+                          {platformGrandTotal.pendingNavCount > 0 && (
+                            <span className="ml-1 text-amber-600">
+                              ({platformGrandTotal.pendingNavCount}只待出)
+                            </span>
+                          )}
+                        </div>
+                      </>
+                    )}
                   </td>
                   <td className="py-3 px-3 text-right whitespace-nowrap">
                     <div className={pnlColorClass(platformGrandTotal.totalPnlCny, scheme)}>
@@ -1305,7 +1347,7 @@ export function HoldingsTab({
                     onClick={() => toggleSort('dailyPnlCny')}
                     className={`inline-flex items-center justify-end gap-1 hover:text-slate-900 cursor-pointer ${sortBy === 'dailyPnlCny' ? 'text-slate-900 font-semibold' : ''}`}
                   >
-                    <span>今日盈亏</span>
+                    <span>{dailyHeaderLabel}</span>
                     {sortBy === 'dailyPnlCny' ? (sortDir === 'desc' ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
                   </button>
                 </th>
@@ -1368,36 +1410,54 @@ export function HoldingsTab({
 
                     <td
                       className="py-3 px-3 text-right whitespace-nowrap"
-                      title={`价格来源：${h.quoteSource}${h.quoteUpdatedAt ? ` ｜ 更新：${h.quoteUpdatedAt.slice(0, 16).replace('T', ' ')}` : ''}`}
+                      title={
+                        h.isNavPending
+                          ? `待出 ${navWindow.expectedNavDate} 官方净值 ｜ 最近已知净值：${h.livePrice.toFixed(h.livePrice < 10 ? 4 : 2)}${h.quoteNavDate ? ` (${h.quoteNavDate})` : ''} ｜ 来源：${h.quoteSource}`
+                          : `价格来源：${h.quoteSource}${h.quoteNavDate ? ` ｜ 净值日期：${h.quoteNavDate}` : ''}${h.quoteUpdatedAt ? ` ｜ 更新：${h.quoteUpdatedAt.slice(0, 16).replace('T', ' ')}` : ''}`
+                      }
                     >
-                      <div className="font-medium text-slate-900">
-                        {h.currency === 'USD' ? '$' : h.currency === 'HKD' ? 'HK$' : '¥'}
-                        {h.livePrice.toFixed(h.livePrice < 10 ? 4 : 2)}
-                      </div>
-                      <div className={`text-[11px] ${pnlColorClass(h.changePct, scheme)}`}>
-                        {h.market === 'PRIVATE_FUND' && ['manual', 'manual_nav', 'cost'].includes(h.quoteSource) ? (
-                          <button
-                            type="button"
-                            onClick={() => void handleQuickNavUpdate(h)}
-                            className="inline-flex items-center gap-0.5 text-purple-600 hover:underline cursor-pointer"
-                          >
-                            <RefreshCcw className="w-2.5 h-2.5" />
-                            <span>更新私募净值</span>
-                          </button>
-                        ) : (
-                          <>
-                            {formatPct(h.changePct)}
-                            {h.isEstimated && <span className="ml-1 text-amber-600">(估)</span>}
-                            {!isReceivableHolding(h) &&
-                              h.market !== 'CASH' &&
-                              (h.quoteSource === 'cost' || h.quoteSource === 'manual') && (
-                                <span className="ml-1 text-[10px] px-1 py-0.2 rounded bg-amber-100 text-amber-700">
-                                  {h.quoteSource === 'cost' ? '成本兜底' : '手动价'}
-                                </span>
-                              )}
-                          </>
-                        )}
-                      </div>
+                      {h.isNavPending ? (
+                        <>
+                          <div className="font-medium text-slate-400">--</div>
+                          <div className="text-[11px] text-amber-600">待出 {expectedNavShort} 净值</div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="font-medium text-slate-900">
+                            {h.currency === 'USD' ? '$' : h.currency === 'HKD' ? 'HK$' : '¥'}
+                            {h.livePrice.toFixed(h.livePrice < 10 ? 4 : 2)}
+                          </div>
+                          <div className={`text-[11px] ${pnlColorClass(h.changePct, scheme)}`}>
+                            {h.market === 'PRIVATE_FUND' && ['manual', 'manual_nav', 'cost'].includes(h.quoteSource) ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleQuickNavUpdate(h)}
+                                className="inline-flex items-center gap-0.5 text-purple-600 hover:underline cursor-pointer"
+                              >
+                                <RefreshCcw className="w-2.5 h-2.5" />
+                                <span>更新私募净值</span>
+                              </button>
+                            ) : (
+                              <>
+                                {formatPct(h.changePct)}
+                                {h.isEstimated && <span className="ml-1 text-amber-600">(估)</span>}
+                                {h.quoteNavDate && !h.isEstimated && (
+                                  <span className="ml-1 text-[10px] text-slate-400">
+                                    {h.quoteNavDate.slice(5)}
+                                  </span>
+                                )}
+                                {!isReceivableHolding(h) &&
+                                  h.market !== 'CASH' &&
+                                  (h.quoteSource === 'cost' || h.quoteSource === 'manual') && (
+                                    <span className="ml-1 text-[10px] px-1 py-0.2 rounded bg-amber-100 text-amber-700">
+                                      {h.quoteSource === 'cost' ? '成本兜底' : '手动价'}
+                                    </span>
+                                  )}
+                              </>
+                            )}
+                          </div>
+                        </>
+                      )}
                     </td>
 
                     <td className="py-3 px-3 text-right whitespace-nowrap">
@@ -1422,8 +1482,16 @@ export function HoldingsTab({
                       </div>
                     </td>
 
-                    <td className={`py-3 px-3 text-right whitespace-nowrap font-medium ${pnlColorClass(h.dailyPnlCny, scheme)}`}>
-                      {formatMoney(h.dailyPnlCny, 'CNY', { signed: true, hide })}
+                    <td
+                      className={`py-3 px-3 text-right whitespace-nowrap font-medium ${
+                        h.isNavPending || (h.market === 'PRIVATE_FUND' && Math.abs(h.dailyPnlCny) < 1e-6)
+                          ? 'text-slate-400'
+                          : pnlColorClass(h.dailyPnlCny, scheme)
+                      }`}
+                    >
+                      {h.isNavPending || (h.market === 'PRIVATE_FUND' && Math.abs(h.dailyPnlCny) < 1e-6)
+                        ? '--'
+                        : formatMoney(h.dailyPnlCny, 'CNY', { signed: true, hide })}
                     </td>
 
                     <td className="py-3 px-3 text-right whitespace-nowrap">

@@ -104,13 +104,94 @@ export function resolveQuotesForUsMode(
   return Array.from(baseByUpper.values());
 }
 
+export interface FundNavDisplayWindow {
+  beijingDate: string;
+  beijingHour: number;
+  weekday: number; // 0=Sun, 1=Mon, ..., 6=Sat
+  isWeekend: boolean;
+  displayTradingDate: string;
+  expectedNavDate: string;
+  isEveningOfficialMode: boolean;
+}
+
+function formatUtcDateYmd(ms: number): string {
+  const date = new Date(ms);
+  const year = date.getUTCFullYear();
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(date.getUTCDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Resolves Beijing time (UTC+8) display window for fund NAVs & daily PnL:
+ * - Sat/Sun: display Friday's trading date & Friday's official NAV.
+ * - Mon-Fri >= 18:00 BJT: expect today's official NAV (pending `--` until published).
+ * - Mon-Fri < 18:00 BJT: expect previous weekday's official NAV (or intraday estimate).
+ */
+export function resolveFundNavDisplayWindow(now: Date = new Date()): FundNavDisplayWindow {
+  const bjtMs = now.getTime() + 8 * 3600 * 1000;
+  const bjt = new Date(bjtMs);
+  const weekday = bjt.getUTCDay();
+  const beijingHour = bjt.getUTCHours();
+  const beijingDate = formatUtcDateYmd(bjtMs);
+
+  if (weekday === 6 || weekday === 0) {
+    const daysBackToFri = weekday === 6 ? 1 : 2;
+    const lastFriday = formatUtcDateYmd(bjtMs - daysBackToFri * 86400 * 1000);
+    return {
+      beijingDate,
+      beijingHour,
+      weekday,
+      isWeekend: true,
+      displayTradingDate: lastFriday,
+      expectedNavDate: lastFriday,
+      isEveningOfficialMode: true,
+    };
+  }
+
+  if (beijingHour >= 18) {
+    return {
+      beijingDate,
+      beijingHour,
+      weekday,
+      isWeekend: false,
+      displayTradingDate: beijingDate,
+      expectedNavDate: beijingDate,
+      isEveningOfficialMode: true,
+    };
+  }
+
+  const prevOffsetDays = weekday === 1 ? 3 : 1;
+  const prevWeekday = formatUtcDateYmd(bjtMs - prevOffsetDays * 86400 * 1000);
+  return {
+    beijingDate,
+    beijingHour,
+    weekday,
+    isWeekend: false,
+    displayTradingDate: beijingDate,
+    expectedNavDate: prevWeekday,
+    isEveningOfficialMode: false,
+  };
+}
+
+export function extractQuoteNavDate(source?: string | null): string | undefined {
+  const match = String(source || '').trim().match(/@(\d{4}-\d{2}-\d{2})$/);
+  return match ? match[1] : undefined;
+}
+
+export function stripQuoteSourceDate(source?: string | null): string {
+  return String(source || '').trim().replace(/@\d{4}-\d{2}-\d{2}$/, '');
+}
+
 export function enrichHoldings(
   holdings: Holding[],
   quotes: MarketQuote[],
   fxRates: FxRate[],
-  scope: ScopeKey = 'all'
+  scope: ScopeKey = 'all',
+  now: Date = new Date()
 ): EnrichedHolding[] {
   const fxMap = buildFxMap(fxRates);
+  const navWindow = resolveFundNavDisplayWindow(now);
   const quoteMap = new Map<string, MarketQuote>();
   for (const q of quotes) {
     quoteMap.set(q.symbol.trim().toUpperCase(), q);
@@ -132,14 +213,17 @@ export function enrichHoldings(
     let changePct = 0;
     let isEstimated = false;
     let quoteSource = 'cost';
+    let quoteNavDate: string | undefined;
+    let isNavPending = false;
     let quoteUpdatedAt: string | undefined;
 
     const isReceivable = isReceivableHolding(h);
+    const baseQuoteSource = stripQuoteSourceDate(quote?.source).toLowerCase();
     const hasLiveOnlineQuote = Boolean(
       quote &&
         Number.isFinite(Number(quote.price)) &&
         Number(quote.price) > 0 &&
-        !['manual', 'manual_nav', 'receivable'].includes((quote.source || '').toLowerCase())
+        !['manual', 'manual_nav', 'receivable'].includes(baseQuoteSource)
     );
 
     if (isReceivable) {
@@ -157,7 +241,8 @@ export function enrichHoldings(
             ? ((livePrice - prevClose) / prevClose) * 100
             : 0;
       isEstimated = Boolean(quote.is_estimated);
-      quoteSource = quote.source || 'market';
+      quoteNavDate = extractQuoteNavDate(quote.source);
+      quoteSource = stripQuoteSourceDate(quote.source) || 'market';
       quoteUpdatedAt = quote.updated_at || quote.quote_time;
     } else if (h.market === 'CASH' || h.market === 'FIXED' || h.market === 'PRIVATE_FUND') {
       livePrice =
@@ -179,12 +264,23 @@ export function enrichHoldings(
             ? ((livePrice - prevClose) / prevClose) * 100
             : 0;
       isEstimated = Boolean(quote.is_estimated);
-      quoteSource = quote.source || 'market';
+      quoteNavDate = extractQuoteNavDate(quote.source);
+      quoteSource = stripQuoteSourceDate(quote.source) || 'market';
       quoteUpdatedAt = quote.updated_at || quote.quote_time;
     } else if (h.manual_price != null && Number(h.manual_price) > 0) {
       livePrice = Number(h.manual_price);
       prevClose = livePrice;
       quoteSource = 'manual';
+    }
+
+    if (quoteNavDate) {
+      if (navWindow.isEveningOfficialMode) {
+        isNavPending = isEstimated || quoteNavDate < navWindow.expectedNavDate;
+      } else {
+        isNavPending = !isEstimated && quoteNavDate < navWindow.expectedNavDate;
+      }
+    } else if (navWindow.isEveningOfficialMode && isEstimated && h.market === 'CN_FUND') {
+      isNavPending = true;
     }
 
     const fxRateToCny = getFxToCny(h.currency, fxMap);
@@ -194,7 +290,10 @@ export function enrichHoldings(
     const costBasisCny = costBasisNative * fxRateToCny;
     const totalPnlCny = marketValueCny - costBasisCny;
     const totalPnlPct = costBasisCny > 0 ? (totalPnlCny / costBasisCny) * 100 : 0;
-    const dailyPnlCny = shares * (livePrice - prevClose) * fxRateToCny;
+    if (isNavPending) {
+      changePct = 0;
+    }
+    const dailyPnlCny = isNavPending ? 0 : shares * (livePrice - prevClose) * fxRateToCny;
 
     return {
       ...h,
@@ -205,6 +304,8 @@ export function enrichHoldings(
       changePct,
       isEstimated,
       quoteSource,
+      quoteNavDate,
+      isNavPending,
       quoteUpdatedAt,
       fxRateToCny,
       marketValueNative,
@@ -240,6 +341,8 @@ export interface PortfolioSummary {
   dailyPnlPct: number;
   soldTodayDailyPnlCny: number;
   soldTodayPrevCloseCny: number;
+  pendingNavCount: number;
+  allInvestedNavPending: boolean;
   byUnderlying: { key: UnderlyingClass; label: string; valueCny: number; weightPct: number; color: string }[];
   byPlatform: {
     key: PlatformKey;
@@ -265,8 +368,7 @@ export function summarizePortfolio(
   allRawHoldings: Holding[] = []
 ): PortfolioSummary {
   const fxMap = buildFxMap(fxRates);
-  const effectiveToday =
-    todayDate || new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+  const effectiveToday = todayDate || resolveFundNavDisplayWindow().displayTradingDate;
 
   const totalValueCny = enriched.reduce((sum, h) => sum + h.marketValueCny, 0);
   const totalCostCny = enriched.reduce((sum, h) => sum + h.costBasisCny, 0);
@@ -277,6 +379,8 @@ export function summarizePortfolio(
   let cashValueCny = 0;
   let receivableValueCny = 0;
   let activeInvestedDailyPnlCny = 0;
+  let investedHoldingCount = 0;
+  let pendingNavCount = 0;
 
   for (const h of enriched) {
     if (isReceivableHolding(h)) {
@@ -284,11 +388,15 @@ export function summarizePortfolio(
     } else if (h.market === 'CASH' || h.underlying_class === 'CASH') {
       cashValueCny += h.marketValueCny;
     } else {
+      investedHoldingCount += 1;
+      if (h.isNavPending) pendingNavCount += 1;
       investedValueCny += h.marketValueCny;
       investedCostCny += h.costBasisCny;
       activeInvestedDailyPnlCny += h.dailyPnlCny;
     }
   }
+  const allInvestedNavPending =
+    investedHoldingCount > 0 && pendingNavCount === investedHoldingCount;
 
   // Include same-day sell/liquidation intraday PnL vs yesterday's close (prev_close)
   const quoteBySymbol = new Map<string, MarketQuote>();
@@ -430,6 +538,8 @@ export function summarizePortfolio(
     dailyPnlPct,
     soldTodayDailyPnlCny,
     soldTodayPrevCloseCny,
+    pendingNavCount,
+    allInvestedNavPending,
     byUnderlying,
     byPlatform,
     byCurrency,
@@ -1496,6 +1606,8 @@ export interface PlatformInvestmentSummary {
   totalPnlCny: number;
   totalPnlPct: number;
   weightPct: number;
+  pendingNavCount: number;
+  allNavPending: boolean;
   holdingNames: string[];
   holdingSymbols: string[];
 }
@@ -1515,7 +1627,7 @@ export function buildPlatformInvestmentSummaries(params: {
 }): PlatformInvestmentSummary[] {
   const fxMap = buildFxMap(params.fxRates);
   const effectiveToday =
-    params.todayDate || new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+    params.todayDate || resolveFundNavDisplayWindow().displayTradingDate;
 
   const activeInvestments = params.enrichedHoldings.filter((h) => isInvestmentHolding(h));
   const review = buildProductReviewSummary({
@@ -1550,6 +1662,7 @@ export function buildPlatformInvestmentSummaries(params: {
     unrealizedPnlCny: number;
     realizedPnlCny: number;
     reviewInvestedCostCny: number;
+    pendingNavCount: number;
     holdingNames: string[];
     holdingSymbols: string[];
   }
@@ -1570,6 +1683,7 @@ export function buildPlatformInvestmentSummaries(params: {
         unrealizedPnlCny: 0,
         realizedPnlCny: 0,
         reviewInvestedCostCny: 0,
+        pendingNavCount: 0,
         holdingNames: [],
         holdingSymbols: [],
       };
@@ -1582,6 +1696,7 @@ export function buildPlatformInvestmentSummaries(params: {
     const pKey = (PLATFORM_META[h.platform] ? h.platform : 'other') as PlatformKey;
     const acc = getAcc(pKey);
     acc.holdingCount += 1;
+    if (h.isNavPending) acc.pendingNavCount += 1;
     acc.owners.add(h.owner);
     acc.marketValueCny += h.marketValueCny;
     acc.costBasisCny += h.costBasisCny;
@@ -1680,6 +1795,11 @@ export function buildPlatformInvestmentSummaries(params: {
       totalPnlCny,
       totalPnlPct,
       weightPct,
+      pendingNavCount: acc.pendingNavCount,
+      allNavPending:
+        acc.holdingCount > 0 &&
+        acc.pendingNavCount === acc.holdingCount &&
+        Math.abs(acc.soldTodayDailyPnlCny) < 1e-6,
       holdingNames: acc.holdingNames,
       holdingSymbols: acc.holdingSymbols,
     });

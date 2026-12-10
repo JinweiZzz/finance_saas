@@ -7,6 +7,7 @@ import {
   computeLiveUnitNav,
   enrichHoldings,
   isReceivableHolding,
+  resolveFundNavDisplayWindow,
   resolvePresetStartDate,
   resolveQuotesForUsMode,
   summarizePortfolio,
@@ -990,5 +991,141 @@ describe('Platform-level investment summary for 全部平台 view', () => {
     expect(alipay.holdingCount).toBe(1);
     expect(alipay.marketValueCny).toBeCloseTo(12000, 2);
     expect(alipay.dailyPnlCny).toBeCloseTo(100, 2);
+  });
+
+  it('applies 18:00 BJT official fund NAV cutoff and weekend Friday display rule', () => {
+    // 2026-12-07 is Monday, 2026-12-10 is Thursday, 2026-12-11 is Friday, 2026-12-12 is Saturday, 2026-12-13 is Sunday
+    const monMorning = resolveFundNavDisplayWindow(new Date('2026-12-07T14:00:00+08:00'));
+    expect(monMorning.isWeekend).toBe(false);
+    expect(monMorning.isEveningOfficialMode).toBe(false);
+    expect(monMorning.displayTradingDate).toBe('2026-12-07');
+    expect(monMorning.expectedNavDate).toBe('2026-12-04');
+
+    const thuAfternoon = resolveFundNavDisplayWindow(new Date('2026-12-10T14:00:00+08:00'));
+    expect(thuAfternoon.isEveningOfficialMode).toBe(false);
+    expect(thuAfternoon.displayTradingDate).toBe('2026-12-10');
+    expect(thuAfternoon.expectedNavDate).toBe('2026-12-09');
+
+    const thuEvening = resolveFundNavDisplayWindow(new Date('2026-12-10T18:30:00+08:00'));
+    expect(thuEvening.isEveningOfficialMode).toBe(true);
+    expect(thuEvening.displayTradingDate).toBe('2026-12-10');
+    expect(thuEvening.expectedNavDate).toBe('2026-12-10');
+
+    const satMorning = resolveFundNavDisplayWindow(new Date('2026-12-12T10:00:00+08:00'));
+    expect(satMorning.isWeekend).toBe(true);
+    expect(satMorning.isEveningOfficialMode).toBe(true);
+    expect(satMorning.displayTradingDate).toBe('2026-12-11');
+    expect(satMorning.expectedNavDate).toBe('2026-12-11');
+
+    const sunNight = resolveFundNavDisplayWindow(new Date('2026-12-13T21:00:00+08:00'));
+    expect(sunNight.isWeekend).toBe(true);
+    expect(sunNight.displayTradingDate).toBe('2026-12-11');
+    expect(sunNight.expectedNavDate).toBe('2026-12-11');
+
+    const fundHoldings: Holding[] = [
+      {
+        id: 'f-ready',
+        owner: 'me',
+        platform: 'alipay',
+        symbol: '004103',
+        name: '已出净值债基',
+        market: 'CN_FUND',
+        underlying_class: 'BOND_FIXED',
+        currency: 'CNY',
+        shares: 10000,
+        avg_cost: 1.1,
+        tags: [],
+        is_active: true,
+      },
+      {
+        id: 'f-pending',
+        owner: 'me',
+        platform: 'gtht',
+        symbol: '110011',
+        name: '未出净值基金',
+        market: 'CN_FUND',
+        underlying_class: 'CN_EQUITY',
+        currency: 'CNY',
+        shares: 10000,
+        avg_cost: 2.0,
+        tags: [],
+        is_active: true,
+      },
+    ];
+    const thuQuotes: MarketQuote[] = [
+      {
+        symbol: '004103',
+        market: 'CN_FUND',
+        price: 1.2,
+        prev_close: 1.19,
+        change_pct: 0.84,
+        currency: 'CNY',
+        is_estimated: false,
+        source: 'eastmoney_fundmob@2026-12-10',
+      },
+      {
+        symbol: '110011',
+        market: 'CN_FUND',
+        price: 2.1,
+        prev_close: 2.05,
+        change_pct: 2.44,
+        currency: 'CNY',
+        is_estimated: false,
+        source: 'eastmoney_fundmob@2026-12-09',
+      },
+    ];
+    const fx: FxRate[] = [{ pair: 'CNY_CNY', rate: 1 }];
+
+    // Before 18:00 on Thu: both funds have >= 2026-12-09 NAV, neither is pending
+    const before18 = enrichHoldings(fundHoldings, thuQuotes, fx, 'all', new Date('2026-12-10T14:00:00+08:00'));
+    const pendingBefore = before18.find((h) => h.symbol === '110011')!;
+    expect(pendingBefore.isNavPending).toBe(false);
+    expect(pendingBefore.quoteSource).toBe('eastmoney_fundmob');
+    expect(pendingBefore.quoteNavDate).toBe('2026-12-09');
+    expect(pendingBefore.dailyPnlCny).toBeCloseTo(500, 2);
+
+    // After 18:00 on Thu: 004103 (2026-12-10) shows today's NAV/PnL; 110011 (2026-12-09) is pending (`--`)
+    const after18 = enrichHoldings(fundHoldings, thuQuotes, fx, 'all', new Date('2026-12-10T18:30:00+08:00'));
+    const readyAfter = after18.find((h) => h.symbol === '004103')!;
+    const pendingAfter = after18.find((h) => h.symbol === '110011')!;
+    expect(readyAfter.isNavPending).toBe(false);
+    expect(readyAfter.dailyPnlCny).toBeCloseTo(100, 2);
+
+    expect(pendingAfter.isNavPending).toBe(true);
+    expect(pendingAfter.dailyPnlCny).toBe(0);
+    expect(pendingAfter.changePct).toBe(0);
+    // Latest known market value & total PnL remain intact
+    expect(pendingAfter.marketValueCny).toBeCloseTo(21000, 2);
+    expect(pendingAfter.totalPnlCny).toBeCloseTo(1000, 2);
+
+    const summaryAfter18 = summarizePortfolio(after18, [], fx, 'all', thuQuotes, '2026-12-10', fundHoldings);
+    expect(summaryAfter18.pendingNavCount).toBe(1);
+    expect(summaryAfter18.allInvestedNavPending).toBe(false);
+    expect(summaryAfter18.dailyPnlCny).toBeCloseTo(100, 2);
+
+    const platAfter18 = buildPlatformInvestmentSummaries({
+      enrichedHoldings: after18,
+      allRawHoldings: fundHoldings,
+      quotes: thuQuotes,
+      fxRates: fx,
+      transactions: [],
+      scope: 'all',
+      todayDate: '2026-12-10',
+    });
+    const gtht = platAfter18.find((p) => p.platform === 'gtht')!;
+    const alipay = platAfter18.find((p) => p.platform === 'alipay')!;
+    expect(gtht.allNavPending).toBe(true);
+    expect(gtht.pendingNavCount).toBe(1);
+    expect(alipay.allNavPending).toBe(false);
+    expect(alipay.pendingNavCount).toBe(0);
+
+    // Weekend (Saturday): Friday NAV (2026-12-11) displays normally; older NAV is pending
+    const friQuotes: MarketQuote[] = [
+      { ...thuQuotes[0], source: 'eastmoney_fundmob@2026-12-11' },
+      { ...thuQuotes[1], source: 'eastmoney_fundmob@2026-12-10' },
+    ];
+    const onSat = enrichHoldings(fundHoldings, friQuotes, fx, 'all', new Date('2026-12-12T11:00:00+08:00'));
+    expect(onSat.find((h) => h.symbol === '004103')!.isNavPending).toBe(false);
+    expect(onSat.find((h) => h.symbol === '110011')!.isNavPending).toBe(true);
   });
 });

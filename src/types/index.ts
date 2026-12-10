@@ -184,6 +184,8 @@ export interface EnrichedHolding extends Holding {
   changePct: number;
   isEstimated: boolean;
   quoteSource: string;
+  quoteNavDate?: string;
+  isNavPending?: boolean;
   quoteUpdatedAt?: string;
   fxRateToCny: number;
   marketValueNative: number;

@@ -28,6 +28,7 @@ import {
   isReceivableHolding,
   pnlBadgeClass,
   pnlColorClass,
+  resolveFundNavDisplayWindow,
   resolvePresetStartDate,
   type PortfolioSummary,
   type TimeframePreset,
@@ -104,10 +105,10 @@ export function OverviewTab({
   syncing,
   syncStatusText,
 }: OverviewTabProps) {
-  const todayStr = useMemo(
-    () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }),
-    []
-  );
+  const navWindow = useMemo(() => resolveFundNavDisplayWindow(), []);
+  const todayStr = navWindow.displayTradingDate;
+  const displayDateShort = navWindow.displayTradingDate.slice(5);
+  const expectedNavShort = navWindow.expectedNavDate.slice(5);
 
   const [preset, setPreset] = useState<TimeframePreset>('month');
   const [customStart, setCustomStart] = useState(() => resolvePresetStartDate('month', todayStr) || todayStr);
@@ -261,10 +262,13 @@ export function OverviewTab({
 
   const topMovers = useMemo(() => {
     return [...holdings]
-      .filter((h) => h.market !== 'CASH' && h.market !== 'FIXED')
+      .filter((h) => h.market !== 'CASH' && h.market !== 'FIXED' && !h.isNavPending)
       .sort((a, b) => Math.abs(b.dailyPnlCny) - Math.abs(a.dailyPnlCny))
       .slice(0, 6);
   }, [holdings]);
+
+  const showDailyPending =
+    summary.allInvestedNavPending && Math.abs(summary.soldTodayDailyPnlCny) < 1e-6;
 
   const totalUsdApprox = usdCnyRate > 0 ? summary.totalValueCny / usdCnyRate : 0;
   const totalCashCny = useMemo(
@@ -312,7 +316,13 @@ export function OverviewTab({
         <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-xs">
           <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="truncate">今日预估盈亏</span>
+              <span className="truncate">
+                {navWindow.isWeekend
+                  ? `周五盈亏 (${displayDateShort})`
+                  : navWindow.isEveningOfficialMode
+                    ? `当日盈亏 (${displayDateShort})`
+                    : '今日预估盈亏'}
+              </span>
               {onChangeUsQuoteMode && (
                 <button
                   type="button"
@@ -335,21 +345,33 @@ export function OverviewTab({
             <span
               title={
                 usQuoteMode === 'live'
-                  ? '口径：实时美股（美股最新/盘中价）+ 当日A股；分母为投资资产昨收市值（不含现金与对外债权），含当日卖出/清仓较昨收盈亏'
-                  : '口径：结算美股（前一交易日美股 + 当日A股，周一=周五美股+周一A股）；分母为投资资产昨收市值（不含现金与对外债权），含当日卖出/清仓较昨收盈亏'
+                  ? '口径：实时美股（美股最新/盘中价）+ 当日A股；18:00后基金按当日官方净值展示（未出显示--），周末显示周五；分母为投资资产昨收市值（不含现金与对外债权）'
+                  : '口径：结算美股（前一交易日美股 + 当日A股，周一=周五美股+周一A股）；18:00后基金按当日官方净值展示（未出显示--），周末显示周五；分母为投资资产昨收市值（不含现金与对外债权）'
               }
-              className={`px-2 py-0.5 rounded-full font-medium ${pnlBadgeClass(summary.dailyPnlCny, scheme)}`}
+              className={`px-2 py-0.5 rounded-full font-medium ${
+                showDailyPending ? 'bg-slate-100 text-slate-500' : pnlBadgeClass(summary.dailyPnlCny, scheme)
+              }`}
             >
-              {formatPct(summary.dailyPnlPct)}
+              {showDailyPending ? '--' : formatPct(summary.dailyPnlPct)}
             </span>
           </div>
-          <div className={`mt-2.5 text-2xl font-bold tracking-tight ${pnlColorClass(summary.dailyPnlCny, scheme)}`}>
-            {formatMoney(summary.dailyPnlCny, 'CNY', { signed: true, hide })}
+          <div
+            className={`mt-2.5 text-2xl font-bold tracking-tight ${
+              showDailyPending ? 'text-slate-400' : pnlColorClass(summary.dailyPnlCny, scheme)
+            }`}
+          >
+            {showDailyPending ? '--' : formatMoney(summary.dailyPnlCny, 'CNY', { signed: true, hide })}
           </div>
           <div className="mt-2 text-xs text-slate-400 truncate">
-            {Math.abs(summary.soldTodayDailyPnlCny) > 0.01
-              ? `含今日卖出/清仓较昨收 ${formatMoney(summary.soldTodayDailyPnlCny, 'CNY', { signed: true, hide })} · ${usQuoteMode === 'live' ? '含美股实时价' : '前日美股+今日A股'}`
-              : `${usQuoteMode === 'live' ? '实时美股+今日A股' : '前日美股+今日A股'} · 投资额 ${formatMoney(summary.investedValueCny, 'CNY', { hide, compact: true })}`}
+            {showDailyPending
+              ? `待出 ${expectedNavShort} 净值（18:00后显示当日净值） · 投资额 ${formatMoney(summary.investedValueCny, 'CNY', { hide, compact: true })}`
+              : summary.pendingNavCount > 0
+                ? `${summary.pendingNavCount}只基金待出 ${expectedNavShort} 净值 · ${navWindow.isWeekend ? `周末显示周五(${displayDateShort})` : usQuoteMode === 'live' ? '实时美股+今日A股' : '前日美股+今日A股'}`
+                : Math.abs(summary.soldTodayDailyPnlCny) > 0.01
+                  ? `含${navWindow.isWeekend ? '周五' : '今日'}卖出/清仓较昨收 ${formatMoney(summary.soldTodayDailyPnlCny, 'CNY', { signed: true, hide })} · ${usQuoteMode === 'live' ? '含美股实时价' : '前日美股+今日A股'}`
+                  : navWindow.isWeekend
+                    ? `周末显示周五(${displayDateShort}) · 投资额 ${formatMoney(summary.investedValueCny, 'CNY', { hide, compact: true })}`
+                    : `${usQuoteMode === 'live' ? '实时美股+今日A股' : '前日美股+今日A股'} · 投资额 ${formatMoney(summary.investedValueCny, 'CNY', { hide, compact: true })}`}
           </div>
         </div>
 
@@ -485,7 +507,7 @@ export function OverviewTab({
                     preset === item.key ? 'bg-white text-slate-900 shadow-xs font-semibold' : 'text-slate-500 hover:text-slate-700'
                   }`}
                 >
-                  {item.label}
+                  {item.key === 'today' && navWindow.isWeekend ? '周五' : item.label}
                 </button>
               ))}
             </div>
@@ -841,7 +863,9 @@ export function OverviewTab({
 
         <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-xs">
           <div className="flex items-center justify-between mb-3">
-            <h2 className="text-sm font-semibold text-slate-900">今日波动重点关注</h2>
+            <h2 className="text-sm font-semibold text-slate-900">
+              {navWindow.isWeekend ? `周五波动重点关注 (${displayDateShort})` : '今日波动重点关注'}
+            </h2>
             <span className="text-[11px] text-slate-400">点击标的查看对应心得</span>
           </div>
           {topMovers.length > 0 ? (
@@ -871,7 +895,7 @@ export function OverviewTab({
                       {formatMoney(h.dailyPnlCny, 'CNY', { signed: true, hide })}
                     </div>
                     <div className={`text-[11px] ${pnlColorClass(h.changePct, scheme)}`}>
-                      今日 {formatPct(h.changePct)} · 累计 {formatPct(h.totalPnlPct)}
+                      {navWindow.isWeekend ? '周五' : '今日'} {formatPct(h.changePct)} · 累计 {formatPct(h.totalPnlPct)}
                     </div>
                   </div>
                 </button>

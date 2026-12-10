@@ -11,7 +11,7 @@ import {
   Settings,
 } from 'lucide-react';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
-import { buildFxMap, enrichHoldings, resolveQuotesForUsMode, summarizePortfolio } from './lib/calculations';
+import { buildFxMap, enrichHoldings, resolveFundNavDisplayWindow, resolveQuotesForUsMode, summarizePortfolio } from './lib/calculations';
 import {
   addCashFlow,
   addNoteComment,
@@ -159,7 +159,7 @@ export default function App() {
   }, [data, effectiveQuotes]);
 
   const todayDateStr = useMemo(
-    () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }),
+    () => resolveFundNavDisplayWindow().displayTradingDate,
     []
   );
 
@@ -262,7 +262,7 @@ export default function App() {
 
   async function handleSaveSnapshotNow() {
     if (!data) return;
-    const todayStr = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+    const todayStr = resolveFundNavDisplayWindow().displayTradingDate;
     await saveManualSnapshotNow(demoMode, {
       holdings: data.holdings,
       quotes: settledQuotes,
@@ -611,7 +611,7 @@ export default function App() {
           const fresh = await fetchWorkspaceData(demoMode);
           setData(fresh);
           if (alsoSaveSnapshot) {
-            const todayStr = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+            const todayStr = resolveFundNavDisplayWindow().displayTradingDate;
             await saveManualSnapshotNow(demoMode, {
               holdings: fresh.holdings,
               quotes: resolveQuotesForUsMode(fresh.quotes, 'settled'),
