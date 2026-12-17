@@ -25,6 +25,7 @@ import {
   computeRealizedPnlCny,
   formatMoney,
   formatPct,
+  isProvidentFundHolding,
   isReceivableHolding,
   pnlBadgeClass,
   pnlColorClass,
@@ -262,7 +263,14 @@ export function OverviewTab({
 
   const topMovers = useMemo(() => {
     return [...holdings]
-      .filter((h) => h.market !== 'CASH' && h.market !== 'FIXED' && !h.isNavPending)
+      .filter(
+        (h) =>
+          h.market !== 'CASH' &&
+          h.market !== 'FIXED' &&
+          !isReceivableHolding(h) &&
+          !isProvidentFundHolding(h) &&
+          !h.isNavPending
+      )
       .sort((a, b) => Math.abs(b.dailyPnlCny) - Math.abs(a.dailyPnlCny))
       .slice(0, 6);
   }, [holdings]);
@@ -305,6 +313,9 @@ export function OverviewTab({
           <div className="mt-2 text-xs text-slate-400 flex items-center justify-between gap-2">
             <span>
               含现金 {formatMoney(totalCashCny, 'CNY', { hide, compact: true })}
+              {summary.providentFundValueCny > 0
+                ? ` · 公积金 ${formatMoney(summary.providentFundValueCny, 'CNY', { hide, compact: true })}`
+                : ''}
               {totalReceivableCny > 0
                 ? ` · 债权 ${formatMoney(totalReceivableCny, 'CNY', { hide, compact: true })}`
                 : ''}
@@ -345,8 +356,8 @@ export function OverviewTab({
             <span
               title={
                 usQuoteMode === 'live'
-                  ? '口径：实时美股（美股最新/盘中价）+ 当日A股；18:00后基金按当日官方净值展示（未出显示--），周末显示周五；分母为投资资产昨收市值（不含现金与对外债权）'
-                  : '口径：结算美股（前一交易日美股 + 当日A股，周一=周五美股+周一A股）；18:00后基金按当日官方净值展示（未出显示--），周末显示周五；分母为投资资产昨收市值（不含现金与对外债权）'
+                  ? '口径：实时美股（美股最新/盘中价）+ 当日A股；18:00后基金按当日官方净值展示（未出显示--），周末显示周五；分母为投资资产昨收市值（不含现金、公积金与对外债权）'
+                  : '口径：结算美股（前一交易日美股 + 当日A股，周一=周五美股+周一A股）；18:00后基金按当日官方净值展示（未出显示--），周末显示周五；分母为投资资产昨收市值（不含现金、公积金与对外债权）'
               }
               className={`px-2 py-0.5 rounded-full font-medium ${
                 showDailyPending ? 'bg-slate-100 text-slate-500' : pnlBadgeClass(summary.dailyPnlCny, scheme)
@@ -379,7 +390,7 @@ export function OverviewTab({
           <div className="flex items-center justify-between text-xs text-slate-500">
             <span>累计总收益 (含已清仓)</span>
             <span
-              title="累计总收益（持仓浮盈 + 已清仓与分红落袋）÷ 累计投资本金（不含现金与对外债权）"
+              title="累计总收益（持仓浮盈 + 已清仓与分红落袋）÷ 累计投资本金（不含现金、公积金与对外债权）"
               className={`px-2 py-0.5 rounded-full font-medium ${pnlBadgeClass(cumulativeTotalPnlCny, scheme)}`}
             >
               {formatPct(cumulativeReturnPct)}
@@ -614,7 +625,7 @@ export function OverviewTab({
                 </span>
               </div>
               <span className="text-[11px] text-slate-400">
-                按区间起点 ¥0 累计，已自动剔除加现金/债权/出入金干扰
+                按区间起点 ¥0 累计，已自动剔除加现金/公积金/债权/出入金干扰
               </span>
             </div>
           )}

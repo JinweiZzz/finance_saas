@@ -9,6 +9,7 @@ import {
   ArrowUpDown,
   Banknote,
   BookOpen,
+  Building2,
   ChevronRight,
   Edit3,
   HandCoins,
@@ -26,6 +27,7 @@ import {
   buildProductReviewSummary,
   formatMoney,
   formatPct,
+  isProvidentFundHolding,
   isReceivableHolding,
   pnlColorClass,
   resolveFundNavDisplayWindow,
@@ -129,7 +131,7 @@ export function HoldingsTab({
   onOpenManualUpdate,
   onOpenSymbolNotes,
 }: HoldingsTabProps) {
-  const [platformFilter, setPlatformFilter] = useState<'all' | 'cash' | 'receivable' | 'closed' | PlatformKey>('all');
+  const [platformFilter, setPlatformFilter] = useState<'all' | 'cash' | 'provident' | 'receivable' | 'closed' | PlatformKey>('all');
   const [closedModalOpen, setClosedModalOpen] = useState(false);
   const [closedForm, setClosedForm] = useState({
     owner: 'me' as OwnerKey,
@@ -208,6 +210,17 @@ export function HoldingsTab({
     platform: 'other' as PlatformKey,
     currency: 'CNY' as CurrencyCode,
     name: '现金 (CNY)',
+    amount: '',
+    note: '',
+  });
+
+  const [providentModalOpen, setProvidentModalOpen] = useState(false);
+  const [providentAddAmount, setProvidentAddAmount] = useState('');
+  const [providentForm, setProvidentForm] = useState({
+    id: '',
+    symbol: '',
+    owner: 'me' as 'me' | 'partner',
+    name: '',
     amount: '',
     note: '',
   });
@@ -342,10 +355,12 @@ export function HoldingsTab({
     const list = holdings.filter((h) => {
       if (platformFilter === 'cash') {
         if (h.market !== 'CASH' && h.underlying_class !== 'CASH') return false;
+      } else if (platformFilter === 'provident') {
+        if (!isProvidentFundHolding(h)) return false;
       } else if (platformFilter === 'receivable') {
         if (!isReceivableHolding(h)) return false;
       } else {
-        if (isReceivableHolding(h)) return false;
+        if (isReceivableHolding(h) || isProvidentFundHolding(h)) return false;
         if (h.platform !== platformFilter) return false;
       }
       if (q && !h.symbol.toLowerCase().includes(q) && !h.name.toLowerCase().includes(q)) return false;
@@ -439,6 +454,94 @@ export function HoldingsTab({
         is_active: amt > 0,
       });
       setCashModalOpen(false);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const providentCards = useMemo(() => {
+    const owners: ('me' | 'partner')[] =
+      scope === 'me' ? ['me'] : scope === 'partner' ? ['partner'] : ['me', 'partner'];
+    return owners.map((ownerKey) => {
+      const items = allEnrichedHoldings.filter(
+        (h) => h.owner === ownerKey && isProvidentFundHolding(h)
+      );
+      const totalCny = items.reduce((sum, item) => sum + item.marketValueCny, 0);
+      return {
+        owner: ownerKey,
+        label: ownerLabel(ownerKey),
+        totalCny,
+        items,
+      };
+    });
+  }, [allEnrichedHoldings, scope, settings]);
+
+  const providentTotalCny = useMemo(
+    () => providentCards.reduce((sum, card) => sum + card.totalCny, 0),
+    [providentCards]
+  );
+
+  function openProvidentModal(ownerKey: 'me' | 'partner', existing?: EnrichedHolding) {
+    setProvidentAddAmount('');
+    if (existing) {
+      setProvidentForm({
+        id: existing.id,
+        symbol: existing.symbol,
+        owner: existing.owner === 'partner' ? 'partner' : 'me',
+        name: existing.name,
+        amount: String(existing.shares),
+        note: existing.notes || '',
+      });
+    } else {
+      const matched = allEnrichedHoldings.find(
+        (h) => h.owner === ownerKey && isProvidentFundHolding(h)
+      );
+      setProvidentForm({
+        id: matched?.id || '',
+        symbol: matched?.symbol || `HPF_${ownerKey.toUpperCase()}`,
+        owner: ownerKey,
+        name: matched?.name || `${ownerLabel(ownerKey)}的公积金`,
+        amount: matched ? String(matched.shares) : '',
+        note: matched?.notes || '',
+      });
+    }
+    setProvidentModalOpen(true);
+  }
+
+  async function handleSaveProvident(e: FormEvent) {
+    e.preventDefault();
+    const amt = Number(providentForm.amount);
+    if (!Number.isFinite(amt) || amt < 0) return;
+
+    setSaving(true);
+    try {
+      const sym = providentForm.symbol || `HPF_${providentForm.owner.toUpperCase()}`;
+      const matchedExisting =
+        providentForm.id ||
+        allRawHoldings.find(
+          (h) =>
+            h.owner === providentForm.owner &&
+            (isProvidentFundHolding(h) || h.symbol.trim().toUpperCase() === sym)
+        )?.id;
+
+      await onSaveHolding({
+        id: matchedExisting || undefined,
+        owner: providentForm.owner,
+        platform: 'other',
+        symbol: sym,
+        name: providentForm.name.trim() || `${ownerLabel(providentForm.owner)}的公积金`,
+        market: 'FIXED',
+        underlying_class: 'OTHER',
+        currency: 'CNY',
+        shares: Number(amt.toFixed(2)),
+        avg_cost: 1,
+        manual_price: 1,
+        quote_symbol: sym,
+        tags: ['公积金', 'provident_fund'],
+        notes: providentForm.note.trim(),
+        is_active: amt > 0,
+      });
+      setProvidentModalOpen(false);
     } finally {
       setSaving(false);
     }
@@ -820,6 +923,76 @@ export function HoldingsTab({
       <div className="rounded-2xl bg-white border border-slate-200/80 p-4 shadow-xs space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
+            <Building2 className="w-4 h-4 text-cyan-600" />
+            <h3 className="text-sm font-semibold text-slate-900">住房公积金（两人分别登记）</h3>
+            {providentTotalCny > 0 && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-cyan-50 text-cyan-700 border border-cyan-200/70">
+                合计 {formatMoney(providentTotalCny, 'CNY', { hide })}
+              </span>
+            )}
+          </div>
+          <span className="text-[11px] text-slate-400">
+            独立于现金与投资账户，分别记录两人公积金余额；计入总资产，不影响投资收益率
+          </span>
+        </div>
+
+        <div className={`grid grid-cols-1 ${providentCards.length >= 2 ? 'md:grid-cols-2' : ''} gap-3`}>
+          {providentCards.map((card) => (
+            <div
+              key={card.owner}
+              className="rounded-xl border border-cyan-200/70 bg-cyan-50/35 p-3.5 flex flex-col justify-between gap-2.5"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-xs font-medium text-slate-600">{card.label} 的公积金</div>
+                  <div className="text-lg font-bold text-slate-900 mt-0.5">
+                    {formatMoney(card.totalCny, 'CNY', { hide })}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openProvidentModal(card.owner, card.items[0])}
+                  className="px-2.5 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-700 text-white text-[11px] font-medium cursor-pointer shrink-0"
+                >
+                  {card.items.length > 0 ? '更新余额' : '+ 登记公积金'}
+                </button>
+              </div>
+
+              {card.items.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {card.items.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => openProvidentModal(card.owner, item)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-white border border-cyan-200 hover:border-cyan-400 text-[11px] text-slate-700 cursor-pointer"
+                      title={item.notes ? `${item.notes}（点击更新余额或累加本月缴存）` : '点击更新余额或累加本月缴存'}
+                    >
+                      <span>{item.name}</span>
+                      <span className="font-semibold text-cyan-700">
+                        {formatMoney(item.shares, 'CNY', { hide })}
+                      </span>
+                      {item.notes && (
+                        <span className="text-[10px] text-slate-400 max-w-[160px] truncate">
+                          · {item.notes}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-[11px] text-slate-400">
+                  暂未登记公积金余额，点右上角可填写个人住房公积金余额及月缴存备注
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="rounded-2xl bg-white border border-slate-200/80 p-4 shadow-xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
             <HandCoins className="w-4 h-4 text-amber-600" />
             <h3 className="text-sm font-semibold text-slate-900">对外债权 / 借出款（借给别人的钱）</h3>
           </div>
@@ -1006,6 +1179,17 @@ export function HoldingsTab({
           </button>
           <button
             type="button"
+            onClick={() => setPlatformFilter('provident')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
+              platformFilter === 'provident'
+                ? 'bg-cyan-600 text-white'
+                : 'bg-cyan-50 text-cyan-700 hover:bg-cyan-100'
+            }`}
+          >
+            公积金
+          </button>
+          <button
+            type="button"
             onClick={() => setPlatformFilter('receivable')}
             className={`px-2.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
               platformFilter === 'receivable'
@@ -1033,7 +1217,7 @@ export function HoldingsTab({
       <div className="rounded-2xl bg-white border border-slate-200/80 overflow-hidden shadow-xs">
         <div className="px-4 py-2.5 bg-slate-50/70 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
           <span>
-            按平台汇总总投资数据（不含现金与对外债权）；点击任意平台行可展开查看该平台下的产品明细
+            按平台汇总总投资数据（不含现金、公积金与对外债权）；点击任意平台行可展开查看该平台下的产品明细
             {navWindow.isWeekend
               ? ` · 周末显示周五 (${displayDateShort}) 净值与盈亏`
               : navWindow.isEveningOfficialMode
@@ -1230,7 +1414,7 @@ export function HoldingsTab({
               {platformSummaries.length === 0 && (
                 <tr>
                   <td colSpan={6} className="py-10 text-center text-slate-400">
-                    当前筛选条件下暂无投资平台数据（现金与对外债权请在上方或对应标签页查看）
+                    当前筛选条件下暂无投资平台数据（现金、公积金与对外债权请在上方或对应标签页查看）
                   </td>
                 </tr>
               )}
@@ -1239,7 +1423,7 @@ export function HoldingsTab({
               <tfoot className="bg-slate-50/90 border-t border-slate-200 font-semibold text-slate-900">
                 <tr>
                   <td className="py-3 px-4">
-                    <div>合计（纯投资，不含现金与债权）</div>
+                    <div>合计（纯投资，不含现金、公积金与债权）</div>
                     <div className="text-[11px] font-normal text-slate-500">
                       {platformGrandTotal.platformCount} 个平台 · {platformGrandTotal.holdingCount} 只在持
                       {platformGrandTotal.closedCount > 0 ? ` · ${platformGrandTotal.closedCount} 只已清仓` : ''}
@@ -1447,6 +1631,7 @@ export function HoldingsTab({
                                   </span>
                                 )}
                                 {!isReceivableHolding(h) &&
+                                  !isProvidentFundHolding(h) &&
                                   h.market !== 'CASH' &&
                                   (h.quoteSource === 'cost' || h.quoteSource === 'manual') && (
                                     <span className="ml-1 text-[10px] px-1 py-0.2 rounded bg-amber-100 text-amber-700">
@@ -1533,13 +1718,25 @@ export function HoldingsTab({
                         </button>
                         <button
                           type="button"
-                          title={isReceivableHolding(h) ? '编辑债权 / 记录还款' : '编辑持仓'}
-                          onClick={() => (isReceivableHolding(h) ? openReceivableModal(h.owner, h) : openEdit(h))}
+                          title={
+                            isReceivableHolding(h)
+                              ? '编辑债权 / 记录还款'
+                              : isProvidentFundHolding(h)
+                                ? '更新公积金余额'
+                                : '编辑持仓'
+                          }
+                          onClick={() =>
+                            isReceivableHolding(h)
+                              ? openReceivableModal(h.owner, h)
+                              : isProvidentFundHolding(h)
+                                ? openProvidentModal(h.owner === 'partner' ? 'partner' : 'me', h)
+                                : openEdit(h)
+                          }
                           className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
                         >
                           <Edit3 className="w-3.5 h-3.5" />
                         </button>
-                        {h.market !== 'CASH' && !isReceivableHolding(h) && (
+                        {h.market !== 'CASH' && !isReceivableHolding(h) && !isProvidentFundHolding(h) && (
                           <button
                             type="button"
                             title="一键清仓归档（保留历史收益与复盘记录）"
@@ -2469,6 +2666,145 @@ export function HoldingsTab({
               </button>
               <button type="submit" disabled={saving} className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium cursor-pointer">
                 {saving ? '保存中...' : '保存现金余额'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {providentModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveProvident}
+            className="w-full max-w-md rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Building2 className="w-4 h-4 text-cyan-600" />
+                <h3 className="text-sm font-semibold text-slate-900">
+                  {providentForm.id ? '更新住房公积金余额' : '登记住房公积金'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setProvidentModalOpen(false)}
+                className="p-1 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 mb-1 font-medium">归属人（分别登记）</label>
+                  <select
+                    value={providentForm.owner}
+                    onChange={(e) => {
+                      const nextOwner = e.target.value as 'me' | 'partner';
+                      const matched = allEnrichedHoldings.find(
+                        (h) => h.owner === nextOwner && isProvidentFundHolding(h)
+                      );
+                      setProvidentAddAmount('');
+                      setProvidentForm({
+                        id: matched?.id || '',
+                        symbol: matched?.symbol || `HPF_${nextOwner.toUpperCase()}`,
+                        owner: nextOwner,
+                        name: matched?.name || `${ownerLabel(nextOwner)}的公积金`,
+                        amount: matched ? String(matched.shares) : '',
+                        note: matched?.notes || '',
+                      });
+                    }}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
+                  >
+                    <option value="me">{settings.me_label}</option>
+                    <option value="partner">{settings.partner_label}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1 font-medium">账户名称</label>
+                  <input
+                    required
+                    value={providentForm.name}
+                    onChange={(e) => setProvidentForm({ ...providentForm, name: e.target.value })}
+                    placeholder="如：北京公积金 / 个人公积金"
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-600 mb-1 font-medium">当前公积金余额 (CNY)</label>
+                <input
+                  required
+                  type="number"
+                  step="any"
+                  min="0"
+                  value={providentForm.amount}
+                  onChange={(e) => setProvidentForm({ ...providentForm, amount: e.target.value })}
+                  placeholder="例如：85000（填 0 将归零隐藏）"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm font-semibold"
+                />
+              </div>
+
+              {providentForm.id && (
+                <div className="rounded-xl bg-cyan-50/70 border border-cyan-200/70 p-3 space-y-2">
+                  <div className="text-[11px] font-medium text-cyan-800">
+                    快捷累加本月缴存（自动加到上方余额）
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={providentAddAmount}
+                      onChange={(e) => setProvidentAddAmount(e.target.value)}
+                      placeholder="输入本月双边缴存金额"
+                      className="flex-1 rounded-lg border border-cyan-200 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const add = Number(providentAddAmount);
+                        const cur = Number(providentForm.amount) || 0;
+                        if (!Number.isFinite(add) || add <= 0) return;
+                        const next = Number((cur + add).toFixed(2));
+                        setProvidentForm({ ...providentForm, amount: String(next) });
+                        setProvidentAddAmount('');
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-700 text-white text-[11px] font-medium cursor-pointer shrink-0"
+                    >
+                      + 累加到余额
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-slate-600 mb-1 font-medium">备注（可选，如月缴存额 / 缴存城市）</label>
+                <input
+                  value={providentForm.note}
+                  onChange={(e) => setProvidentForm({ ...providentForm, note: e.target.value })}
+                  placeholder="例如：北京公积金，每月双边缴存 5000 元"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-100 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setProvidentModalOpen(false)}
+                className="px-4 py-2 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-600 cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {saving ? '保存中...' : '保存公积金'}
               </button>
             </div>
           </form>

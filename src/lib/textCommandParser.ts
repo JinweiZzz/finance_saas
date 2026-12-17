@@ -8,7 +8,7 @@ import type {
   UnderlyingClass,
 } from '../types';
 import { PLATFORM_META } from '../types';
-import { getFxToCny, isReceivableHolding } from './calculations';
+import { getFxToCny, isProvidentFundHolding, isReceivableHolding } from './calculations';
 import { inferAssetMeta } from './parsers';
 
 export type ParsedActionKind =
@@ -432,6 +432,81 @@ export function parseTextCommandsLocally(params: {
             holdingId: matchedLoan.id,
             updates: { shares: nextShares, avg_cost: 1, manual_price: 1 },
             summary: `${matchedLoan.name} 收到还款 ${amtInfo.amount} → 剩余未还 ${nextShares} ${matchedLoan.currency}`,
+          });
+          return;
+        }
+      }
+    }
+
+    // 0a. Dedicated Housing Provident Fund (公积金) commands: e.g. "我的公积金改成80000元" / "男朋友公积金增加了4000元"
+    const mentionsProvident = /(住房公积金|公积金)/.test(clause);
+    if (mentionsProvident) {
+      const amtInfo = extractAmountAndCurrency(clause);
+      if (amtInfo && amtInfo.amount >= 0) {
+        const targetOwner: 'me' | 'partner' = owner === 'partner' ? 'partner' : 'me';
+        const ownerName = targetOwner === 'partner' ? params.settings.partner_label : params.settings.me_label;
+        const existingHpf = params.holdings.find(
+          (h) => isProvidentFundHolding(h) && h.owner === targetOwner
+        );
+        const isIncrease = /(增加|多了|加了|缴存|入账|存入|补缴)/.test(clause);
+        const isDecrease = /(减少|少了|提取|取出|支取|扣了|减去|用了)/.test(clause);
+        const isSet =
+          /(改成|改为|更新为|更新成|设为|调整为|调整成|变成|余额|为|是|有)/.test(clause) &&
+          !isIncrease &&
+          !isDecrease;
+
+        if (existingHpf) {
+          if (isIncrease || isDecrease) {
+            const nextBal = Math.max(
+              0,
+              Number((existingHpf.shares + (isDecrease ? -amtInfo.amount : amtInfo.amount)).toFixed(2))
+            );
+            actions.push({
+              id: makeId('local-hpf-delta', idx),
+              selected: true,
+              kind: 'update_holding',
+              sourceEngine: 'local',
+              holdingId: existingHpf.id,
+              updates: { shares: nextBal, avg_cost: 1, manual_price: 1 },
+              summary: `${existingHpf.name} ${isDecrease ? '提取/减少' : '缴存/增加'} ${amtInfo.amount} CNY → 余额 ${nextBal} CNY`,
+            });
+            return;
+          }
+          if (isSet) {
+            const nextBal = Number(amtInfo.amount.toFixed(2));
+            actions.push({
+              id: makeId('local-hpf-set', idx),
+              selected: true,
+              kind: 'update_holding',
+              sourceEngine: 'local',
+              holdingId: existingHpf.id,
+              updates: { shares: nextBal, avg_cost: 1, manual_price: 1 },
+              summary: `更新 ${existingHpf.name} 余额 → ${nextBal} CNY`,
+            });
+            return;
+          }
+        } else if (amtInfo.amount > 0) {
+          const sym = `HPF_${targetOwner.toUpperCase()}`;
+          actions.push({
+            id: makeId('local-hpf-create', idx),
+            selected: true,
+            kind: 'create_holding',
+            sourceEngine: 'local',
+            summary: `新增 ${ownerName}的公积金：${amtInfo.amount} CNY`,
+            updates: {
+              symbol: sym,
+              name: `${ownerName}的公积金`,
+              owner: targetOwner,
+              platform: 'other',
+              market: 'FIXED',
+              underlying_class: 'OTHER',
+              currency: 'CNY',
+              shares: Number(amtInfo.amount.toFixed(2)),
+              avg_cost: 1,
+              manual_price: 1,
+              tags: ['公积金', 'provident_fund'],
+              notes: clause,
+            },
           });
           return;
         }

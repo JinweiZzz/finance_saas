@@ -42,6 +42,19 @@ export function isReceivableHolding(
   );
 }
 
+export function isProvidentFundHolding(
+  h: Pick<Holding, 'symbol' | 'tags'> | { symbol?: string; tags?: string[] }
+): boolean {
+  const sym = (h.symbol || '').trim().toUpperCase();
+  if (sym.startsWith('HPF_') || sym.startsWith('GJJ_') || sym.startsWith('PROVIDENT_')) return true;
+  const tags = h.tags || [];
+  return tags.some((tag) =>
+    ['provident_fund', 'housing_fund', 'hpf', 'gjj', '公积金', '住房公积金'].includes(
+      String(tag).trim().toLowerCase()
+    )
+  );
+}
+
 export function isInvestmentHolding(
   h: Pick<Holding, 'symbol' | 'tags' | 'market' | 'underlying_class'> | {
     symbol?: string;
@@ -51,6 +64,7 @@ export function isInvestmentHolding(
   }
 ): boolean {
   if (isReceivableHolding(h)) return false;
+  if (isProvidentFundHolding(h)) return false;
   if (h.market === 'CASH' || h.underlying_class === 'CASH') return false;
   return true;
 }
@@ -218,18 +232,24 @@ export function enrichHoldings(
     let quoteUpdatedAt: string | undefined;
 
     const isReceivable = isReceivableHolding(h);
+    const isProvidentFund = isProvidentFundHolding(h);
     const baseQuoteSource = stripQuoteSourceDate(quote?.source).toLowerCase();
     const hasLiveOnlineQuote = Boolean(
       quote &&
         Number.isFinite(Number(quote.price)) &&
         Number(quote.price) > 0 &&
-        !['manual', 'manual_nav', 'receivable'].includes(baseQuoteSource)
+        !['manual', 'manual_nav', 'receivable', 'provident_fund'].includes(baseQuoteSource)
     );
 
     if (isReceivable) {
       livePrice = h.manual_price != null && Number(h.manual_price) > 0 ? Number(h.manual_price) : 1;
       prevClose = livePrice;
       quoteSource = 'receivable';
+      quoteUpdatedAt = h.updated_at;
+    } else if (isProvidentFund) {
+      livePrice = h.manual_price != null && Number(h.manual_price) > 0 ? Number(h.manual_price) : 1;
+      prevClose = livePrice;
+      quoteSource = 'provident_fund';
       quoteUpdatedAt = h.updated_at;
     } else if (h.market !== 'CASH' && hasLiveOnlineQuote && quote) {
       livePrice = Number(quote.price);
@@ -334,6 +354,7 @@ export interface PortfolioSummary {
   investedValueCny: number;
   investedCostCny: number;
   cashValueCny: number;
+  providentFundValueCny: number;
   receivableValueCny: number;
   totalPnlCny: number;
   totalPnlPct: number;
@@ -377,6 +398,7 @@ export function summarizePortfolio(
   let investedValueCny = 0;
   let investedCostCny = 0;
   let cashValueCny = 0;
+  let providentFundValueCny = 0;
   let receivableValueCny = 0;
   let activeInvestedDailyPnlCny = 0;
   let investedHoldingCount = 0;
@@ -385,6 +407,8 @@ export function summarizePortfolio(
   for (const h of enriched) {
     if (isReceivableHolding(h)) {
       receivableValueCny += h.marketValueCny;
+    } else if (isProvidentFundHolding(h)) {
+      providentFundValueCny += h.marketValueCny;
     } else if (h.market === 'CASH' || h.underlying_class === 'CASH') {
       cashValueCny += h.marketValueCny;
     } else {
@@ -531,6 +555,7 @@ export function summarizePortfolio(
     investedValueCny,
     investedCostCny,
     cashValueCny,
+    providentFundValueCny,
     receivableValueCny,
     totalPnlCny,
     totalPnlPct,

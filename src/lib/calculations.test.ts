@@ -6,6 +6,7 @@ import {
   computeRealizedPnlCny,
   computeLiveUnitNav,
   enrichHoldings,
+  isProvidentFundHolding,
   isReceivableHolding,
   resolveFundNavDisplayWindow,
   resolvePresetStartDate,
@@ -1127,5 +1128,83 @@ describe('Platform-level investment summary for 全部平台 view', () => {
     const onSat = enrichHoldings(fundHoldings, friQuotes, fx, 'all', new Date('2026-12-12T11:00:00+08:00'));
     expect(onSat.find((h) => h.symbol === '004103')!.isNavPending).toBe(false);
     expect(onSat.find((h) => h.symbol === '110011')!.isNavPending).toBe(true);
+  });
+
+  it('tracks individual housing provident funds in total assets while excluding them from investment return denominators', () => {
+    const hList: Holding[] = [
+      {
+        id: 'eq-1',
+        owner: 'me',
+        platform: 'gtht',
+        symbol: '510300',
+        name: '沪深300ETF',
+        market: 'CN_ETF',
+        underlying_class: 'CN_EQUITY',
+        currency: 'CNY',
+        shares: 10000,
+        avg_cost: 4.0,
+        tags: [],
+        is_active: true,
+      },
+      {
+        id: 'hpf-me',
+        owner: 'me',
+        platform: 'other',
+        symbol: 'HPF_ME',
+        name: '我的公积金',
+        market: 'FIXED',
+        underlying_class: 'OTHER',
+        currency: 'CNY',
+        shares: 85000,
+        avg_cost: 1,
+        manual_price: 1,
+        tags: ['公积金', 'provident_fund'],
+        is_active: true,
+      },
+      {
+        id: 'hpf-partner',
+        owner: 'partner',
+        platform: 'other',
+        symbol: 'HPF_PARTNER',
+        name: '伴侣的公积金',
+        market: 'FIXED',
+        underlying_class: 'OTHER',
+        currency: 'CNY',
+        shares: 65000,
+        avg_cost: 1,
+        manual_price: 1,
+        tags: ['公积金', 'provident_fund'],
+        is_active: true,
+      },
+    ];
+    const quotes: MarketQuote[] = [
+      { symbol: '510300', market: 'CN_ETF', price: 4.4, prev_close: 4.0, change_pct: 10, currency: 'CNY', is_estimated: false, source: 'tencent' },
+    ];
+    const fx: FxRate[] = [{ pair: 'CNY_CNY', rate: 1 }];
+
+    expect(isProvidentFundHolding(hList[1])).toBe(true);
+    expect(isProvidentFundHolding(hList[2])).toBe(true);
+    expect(isProvidentFundHolding(hList[0])).toBe(false);
+
+    const enriched = enrichHoldings(hList, quotes, fx, 'all');
+    const summary = summarizePortfolio(enriched, [], fx, 'all', quotes, '2026-12-17', hList);
+    expect(summary.providentFundValueCny).toBeCloseTo(150000, 2);
+    expect(summary.totalValueCny).toBeCloseTo(194000, 2);
+    expect(summary.investedValueCny).toBeCloseTo(44000, 2);
+    expect(summary.investedCostCny).toBeCloseTo(40000, 2);
+    // Daily and total return denominators exclude provident funds (+4000 / 40000 = +10%)
+    expect(summary.dailyPnlPct).toBeCloseTo(10, 2);
+    expect(summary.totalPnlPct).toBeCloseTo(10, 2);
+
+    const platRows = buildPlatformInvestmentSummaries({
+      enrichedHoldings: enriched,
+      allRawHoldings: hList,
+      quotes,
+      fxRates: fx,
+      transactions: [],
+      scope: 'all',
+      todayDate: '2026-12-17',
+    });
+    expect(platRows.map((r) => r.platform)).toEqual(['gtht']);
   });
 });

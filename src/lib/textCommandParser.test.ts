@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { parseTextCommandsLocally } from './textCommandParser';
 import { buildFxMap, enrichHoldings } from './calculations';
 import { DEMO_FX_RATES, DEMO_HOLDINGS, DEMO_QUOTES, DEMO_SETTINGS } from './demoData';
+import type { EnrichedHolding } from '../types';
 
 describe('parseTextCommandsLocally', () => {
   const holdings = enrichHoldings(DEMO_HOLDINGS, DEMO_QUOTES, DEMO_FX_RATES, 'all');
@@ -257,5 +258,63 @@ describe('parseTextCommandsLocally', () => {
     expect(settled[0].kind).toBe('update_holding');
     expect(settled[0].holdingId).toBe('loan-xm');
     expect(settled[0].updates?.shares).toBe(0);
+  });
+
+  it('parses individual housing provident fund create and monthly deposit commands', () => {
+    const createActions = parseTextCommandsLocally({
+      text: '我的公积金改成85000元',
+      holdings: [],
+      settings: DEMO_SETTINGS,
+      fxMap,
+      todayDate,
+    });
+    expect(createActions).toHaveLength(1);
+    expect(createActions[0].kind).toBe('create_holding');
+    expect(createActions[0].updates?.symbol).toBe('HPF_ME');
+    expect(createActions[0].updates?.shares).toBe(85000);
+    expect(createActions[0].updates?.owner).toBe('me');
+
+    const withHpf: EnrichedHolding[] = [
+      {
+        id: 'hpf-p',
+        owner: 'partner',
+        platform: 'other',
+        symbol: 'HPF_PARTNER',
+        name: '伴侣的公积金',
+        market: 'FIXED',
+        underlying_class: 'OTHER',
+        currency: 'CNY',
+        shares: 60000,
+        avg_cost: 1,
+        manual_price: 1,
+        tags: ['公积金', 'provident_fund'],
+        is_active: true,
+        livePrice: 1,
+        prevClose: 1,
+        changePct: 0,
+        isEstimated: false,
+        quoteSource: 'provident_fund',
+        fxRateToCny: 1,
+        marketValueNative: 60000,
+        costBasisNative: 60000,
+        marketValueCny: 60000,
+        costBasisCny: 60000,
+        totalPnlCny: 0,
+        totalPnlPct: 0,
+        dailyPnlCny: 0,
+        weightPct: 10,
+      },
+    ];
+    const addActions = parseTextCommandsLocally({
+      text: '男朋友公积金增加了4000元',
+      holdings: withHpf,
+      settings: DEMO_SETTINGS,
+      fxMap,
+      todayDate,
+    });
+    expect(addActions).toHaveLength(1);
+    expect(addActions[0].kind).toBe('update_holding');
+    expect(addActions[0].holdingId).toBe('hpf-p');
+    expect(addActions[0].updates?.shares).toBe(64000);
   });
 });
