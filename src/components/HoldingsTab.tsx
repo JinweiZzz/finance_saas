@@ -1804,7 +1804,7 @@ export function HoldingsTab({
                             title="一键清仓归档（保留历史收益与复盘记录）"
                             onClick={() => {
                               setTxHolding(h);
-                              setTxSyncCashPool(false);
+                              setTxSyncCashPool(true);
                               setTxForm({
                                 tx_type: 'sell',
                                 tx_date: new Date().toISOString().slice(0, 10),
@@ -2405,7 +2405,7 @@ export function HoldingsTab({
                     onChange={(e) => {
                       const nextType = e.target.value as 'buy' | 'sell' | 'dividend' | 'adjust';
                       setTxForm({ ...txForm, tx_type: nextType });
-                      setTxSyncCashPool(nextType === 'buy');
+                      setTxSyncCashPool(nextType === 'buy' || nextType === 'sell');
                     }}
                     className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
                   >

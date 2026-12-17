@@ -186,7 +186,7 @@ export function TextRebalanceBar({
               fee: Number(act.fee) || 0,
               thesis: act.thesis || inputText.trim(),
             },
-            { syncCashPool: txType === 'buy' ? autoDeductCash : false }
+            { syncCashPool: txType === 'buy' || txType === 'sell' ? autoDeductCash : false }
           );
         } else if (act.kind === 'update_holding' && act.holdingId && act.updates) {
           const target = holdingById.get(act.holdingId);
@@ -354,7 +354,7 @@ export function TextRebalanceBar({
                   checked={autoDeductCash}
                   onChange={(e) => setAutoDeductCash(e.target.checked)}
                 />
-                <span>加仓/新增投资自动扣减现金池（美股扣{settings.joint_label}，其余扣个人现金）</span>
+                <span>买卖/新增投资自动联动现金池（买入扣减、卖出回款入账；美股走{settings.joint_label}，其余走个人现金）</span>
               </label>
               <button
                 type="button"
@@ -404,7 +404,19 @@ export function TextRebalanceBar({
                 const px = Number(act.price) || 0;
                 const nextShares = Math.max(0, target.shares - (Number(act.shares) || 0));
                 const realizedCny = ((px - target.avg_cost) * sellShares - (Number(act.fee) || 0)) * target.fxRateToCny;
-                impactText = `份额 ${target.shares.toFixed(2)} → ${nextShares.toFixed(2)} · 永久计入落袋收益 ${formatMoney(realizedCny, 'CNY', { signed: true, hide: prefs.hideAmounts })}${nextShares <= 0 ? '（清仓归档，曲线不断层）' : ''}`;
+                const proceedsNative = Math.max(0, (Number(act.shares) || 0) * px - (Number(act.fee) || 0));
+                const poolOwner = resolveInvestmentCashPoolOwner(target);
+                const poolName =
+                  poolOwner === 'joint'
+                    ? settings.joint_label
+                    : poolOwner === 'partner'
+                      ? settings.partner_label
+                      : settings.me_label;
+                const cashHint =
+                  autoDeductCash && isInvestmentHolding(target) && proceedsNative > 0
+                    ? ` · 回款入账「${poolName}」现金池 +${formatMoney(proceedsNative, target.currency, { hide: prefs.hideAmounts })}${isUsInvestmentHolding(target) ? '（美股→共同账户）' : ''}`
+                    : '';
+                impactText = `份额 ${target.shares.toFixed(2)} → ${nextShares.toFixed(2)} · 永久计入落袋收益 ${formatMoney(realizedCny, 'CNY', { signed: true, hide: prefs.hideAmounts })}${nextShares <= 0 ? '（清仓归档，曲线不断层）' : ''}${cashHint}`;
               } else if (target && act.kind === 'tx_dividend') {
                 const divCny = ((Number(act.shares) || 1) * (Number(act.price) || 0) - (Number(act.fee) || 0)) * target.fxRateToCny;
                 impactText = `永久计入落袋分红 ${formatMoney(divCny, 'CNY', { signed: true, hide: prefs.hideAmounts })}`;

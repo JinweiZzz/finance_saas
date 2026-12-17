@@ -645,7 +645,7 @@ export default function App() {
               ];
               let cashMsg = '';
               const shouldSyncCash =
-                options?.syncCashPool !== undefined ? options.syncCashPool : tx.tx_type === 'buy';
+                options?.syncCashPool !== undefined ? options.syncCashPool : tx.tx_type === 'buy' || tx.tx_type === 'sell';
               if (shouldSyncCash && isInvestmentHolding(h)) {
                 if (tx.tx_type === 'buy') {
                   const buyAmtNative = tx.shares * tx.price + (tx.fee || 0);

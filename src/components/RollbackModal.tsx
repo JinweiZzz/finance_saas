@@ -170,7 +170,7 @@ export function RollbackModal({
     setSelectedTxId(tx.id);
     setEditShares(String(Number(plan.restoredShares.toFixed(4))));
     setEditAvgCost(String(Number(plan.restoredAvgCost.toFixed(4))));
-    setSyncCashPool(plan.cashPoolDirection === 'refund_to_cash');
+    setSyncCashPool(plan.cashPoolDirection !== 'none');
   };
 
   const handleRunUndoEntry = async (entry: OperationUndoEntry) => {
@@ -520,7 +520,7 @@ export function RollbackModal({
                                 <span>
                                   {activeTxPlan.cashPoolDirection === 'refund_to_cash'
                                     ? `同步将 ${formatMoney(activeTxPlan.cashPoolAmountNative, tx.currency, { hide: prefs.hideAmounts })} 退回「${ownerLabel(activeTxPlan.cashPoolOwner)}」现金池`
-                                    : `同步从「${ownerLabel(activeTxPlan.cashPoolOwner)}」现金池扣回 ${formatMoney(activeTxPlan.cashPoolAmountNative, tx.currency, { hide: prefs.hideAmounts })} 卖出回款（若卖出时未入账现金池请勿勾选）`}
+                                    : `同步从「${ownerLabel(activeTxPlan.cashPoolOwner)}」现金池扣回 ${formatMoney(activeTxPlan.cashPoolAmountNative, tx.currency, { hide: prefs.hideAmounts })} 卖出回款（若该笔卖出当时未入账现金池，请取消勾选）`}
                                 </span>
                               </label>
                             )}
