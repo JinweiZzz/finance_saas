@@ -7,6 +7,9 @@ import {
   computeLiveUnitNav,
   enrichHoldings,
   isProvidentFundHolding,
+  planCashPoolCredit,
+  planCashPoolDeduction,
+  resolveInvestmentCashPoolOwner,
   isReceivableHolding,
   resolveFundNavDisplayWindow,
   resolvePresetStartDate,
@@ -1206,5 +1209,177 @@ describe('Platform-level investment summary for 全部平台 view', () => {
       todayDate: '2026-12-17',
     });
     expect(platRows.map((r) => r.platform)).toEqual(['gtht']);
+  });
+
+  it('deducts US investments from joint cash pool and non-US investments from personal cash pool', () => {
+    const fx: FxRate[] = [
+      { pair: 'CNY_CNY', rate: 1 },
+      { pair: 'USD_CNY', rate: 7.0 },
+      { pair: 'HKD_CNY', rate: 0.9 },
+    ];
+    const cashHoldings: Holding[] = [
+      {
+        id: 'cash-joint-usd',
+        owner: 'joint',
+        platform: 'schwab',
+        symbol: 'CASH_USD',
+        name: '共同美元现金',
+        market: 'CASH',
+        underlying_class: 'CASH',
+        currency: 'USD',
+        shares: 1000,
+        avg_cost: 1,
+        manual_price: 1,
+        tags: ['现金储备'],
+        is_active: true,
+      },
+      {
+        id: 'cash-joint-cny',
+        owner: 'joint',
+        platform: 'other',
+        symbol: 'CASH_CNY',
+        name: '共同人民币现金',
+        market: 'CASH',
+        underlying_class: 'CASH',
+        currency: 'CNY',
+        shares: 20000,
+        avg_cost: 1,
+        manual_price: 1,
+        tags: ['现金储备'],
+        is_active: true,
+      },
+      {
+        id: 'cash-me-broker',
+        owner: 'me',
+        platform: 'chuancai',
+        symbol: 'CASH_CNY',
+        name: '川财可用资金',
+        market: 'CASH',
+        underlying_class: 'CASH',
+        currency: 'CNY',
+        shares: 3000,
+        avg_cost: 1,
+        manual_price: 1,
+        tags: ['现金储备'],
+        is_active: true,
+      },
+      {
+        id: 'cash-me-bank',
+        owner: 'me',
+        platform: 'other',
+        symbol: 'CASH_CNY',
+        name: '我的银行卡现金',
+        market: 'CASH',
+        underlying_class: 'CASH',
+        currency: 'CNY',
+        shares: 10000,
+        avg_cost: 1,
+        manual_price: 1,
+        tags: ['现金储备'],
+        is_active: true,
+      },
+      {
+        id: 'cash-partner-bank',
+        owner: 'partner',
+        platform: 'other',
+        symbol: 'CASH_CNY',
+        name: '伴侣现金',
+        market: 'CASH',
+        underlying_class: 'CASH',
+        currency: 'CNY',
+        shares: 5000,
+        avg_cost: 1,
+        manual_price: 1,
+        tags: ['现金储备'],
+        is_active: true,
+      },
+    ];
+
+    // 1. Even when owner='me' buys a US ETF on Schwab, it MUST deduct from 'joint' cash pool
+    //    (first $1,000 USD in Schwab, then remaining $500 = ¥3,500 from joint CNY cash)
+    const usBuyTarget = {
+      owner: 'me' as const,
+      platform: 'schwab' as const,
+      symbol: 'QQQ',
+      market: 'US_ETF' as const,
+      underlying_class: 'US_EQUITY' as const,
+      currency: 'USD' as const,
+      tags: [],
+    };
+    expect(resolveInvestmentCashPoolOwner(usBuyTarget)).toBe('joint');
+    const usPlan = planCashPoolDeduction({
+      allHoldings: cashHoldings,
+      targetHolding: usBuyTarget,
+      amountNative: 1500,
+      fxRates: fx,
+    });
+    expect(usPlan.poolOwner).toBe('joint');
+    expect(usPlan.shortfallCny).toBe(0);
+    expect(usPlan.totalDeductedCny).toBeCloseTo(10500, 2);
+    expect(usPlan.adjustments).toHaveLength(2);
+    expect(usPlan.adjustments[0].holding.id).toBe('cash-joint-usd');
+    expect(usPlan.adjustments[0].nextShares).toBe(0);
+    expect(usPlan.adjustments[1].holding.id).toBe('cash-joint-cny');
+    expect(usPlan.adjustments[1].deductedNative).toBeCloseTo(3500, 2);
+    expect(usPlan.adjustments[1].nextShares).toBeCloseTo(16500, 2);
+
+    // 2. Domestic A-share buy by 'me' on 'chuancai' deducts from 'me' personal cash
+    //    (first ¥3,000 on chuancai, then remaining ¥4,000 from 'me' bank cash; never touches joint or partner!)
+    const cnBuyTarget = {
+      owner: 'me' as const,
+      platform: 'chuancai' as const,
+      symbol: '510300',
+      market: 'CN_ETF' as const,
+      underlying_class: 'CN_EQUITY' as const,
+      currency: 'CNY' as const,
+      tags: [],
+    };
+    expect(resolveInvestmentCashPoolOwner(cnBuyTarget)).toBe('me');
+    const cnPlan = planCashPoolDeduction({
+      allHoldings: cashHoldings,
+      targetHolding: cnBuyTarget,
+      amountNative: 7000,
+      fxRates: fx,
+    });
+    expect(cnPlan.poolOwner).toBe('me');
+    expect(cnPlan.shortfallCny).toBe(0);
+    expect(cnPlan.adjustments.map((a) => [a.holding.id, a.nextShares])).toEqual([
+      ['cash-me-broker', 0],
+      ['cash-me-bank', 6000],
+    ]);
+
+    // 3. Partner buying domestic QDII US-equity CNY fund on Alipay deducts from 'partner' personal cash
+    //    and clamps cleanly at 0 when exceeding balance
+    const partnerQdii = {
+      owner: 'partner' as const,
+      platform: 'alipay' as const,
+      symbol: '006479',
+      market: 'CN_FUND' as const,
+      underlying_class: 'US_EQUITY' as const,
+      currency: 'CNY' as const,
+      tags: [],
+    };
+    expect(resolveInvestmentCashPoolOwner(partnerQdii)).toBe('partner');
+    const partnerPlan = planCashPoolDeduction({
+      allHoldings: cashHoldings,
+      targetHolding: partnerQdii,
+      amountNative: 8000,
+      fxRates: fx,
+    });
+    expect(partnerPlan.poolOwner).toBe('partner');
+    expect(partnerPlan.totalDeductedCny).toBeCloseTo(5000, 2);
+    expect(partnerPlan.shortfallCny).toBeCloseTo(3000, 2);
+    expect(partnerPlan.adjustments[0].nextShares).toBe(0);
+
+    // 4. Optional sell credit routes US proceeds back to joint USD cash
+    const creditPlan = planCashPoolCredit({
+      allHoldings: cashHoldings,
+      targetHolding: usBuyTarget,
+      amountNative: 250,
+      fxRates: fx,
+    });
+    expect(creditPlan?.poolOwner).toBe('joint');
+    expect(creditPlan?.existingHolding?.id).toBe('cash-joint-usd');
+    expect(creditPlan?.nextShares).toBe(1250);
   });
 });

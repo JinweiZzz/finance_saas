@@ -27,10 +27,14 @@ import {
   buildProductReviewSummary,
   formatMoney,
   formatPct,
+  getFxToCny,
+  isInvestmentHolding,
   isProvidentFundHolding,
   isReceivableHolding,
+  isUsInvestmentHolding,
   pnlColorClass,
   resolveFundNavDisplayWindow,
+  resolveInvestmentCashPoolOwner,
 } from '../lib/calculations';
 import type {
   AppSettings,
@@ -65,11 +69,15 @@ interface HoldingsTabProps {
   fxMap: Record<string, number>;
   settings: AppSettings;
   prefs: LocalPreferences;
-  onSaveHolding: (holding: Omit<Holding, 'id'> & { id?: string }) => Promise<void>;
+  onSaveHolding: (
+    holding: Omit<Holding, 'id'> & { id?: string },
+    options?: { deductCash?: boolean; deductAmountNative?: number }
+  ) => Promise<void>;
   onDeleteHolding: (id: string) => Promise<void>;
   onRecordTx: (
     holding: EnrichedHolding,
-    tx: { tx_type: 'buy' | 'sell' | 'dividend' | 'adjust'; tx_date: string; shares: number; price: number; fee: number; thesis: string }
+    tx: { tx_type: 'buy' | 'sell' | 'dividend' | 'adjust'; tx_date: string; shares: number; price: number; fee: number; thesis: string },
+    options?: { syncCashPool?: boolean }
   ) => Promise<void>;
   onRecordClosedHolding?: (payload: {
     owner: OwnerKey;
@@ -180,9 +188,12 @@ export function HoldingsTab({
 
   const [editOpen, setEditOpen] = useState(false);
   const [form, setForm] = useState({ ...EMPTY_FORM });
+  const [formDeductCash, setFormDeductCash] = useState(true);
+  const [editInitialCostNative, setEditInitialCostNative] = useState(0);
   const [saving, setSaving] = useState(false);
 
   const [txHolding, setTxHolding] = useState<EnrichedHolding | null>(null);
+  const [txSyncCashPool, setTxSyncCashPool] = useState(true);
   const [txForm, setTxForm] = useState({
     tx_type: 'buy' as 'buy' | 'sell' | 'dividend' | 'adjust',
     tx_date: new Date().toISOString().slice(0, 10),
@@ -625,12 +636,28 @@ export function HoldingsTab({
     }
   }
 
+  function getCashPoolBalanceCny(ownerKey: OwnerKey): number {
+    return allEnrichedHoldings
+      .filter(
+        (h) =>
+          h.owner === ownerKey &&
+          (h.market === 'CASH' || h.underlying_class === 'CASH') &&
+          !isReceivableHolding(h) &&
+          !isProvidentFundHolding(h)
+      )
+      .reduce((sum, item) => sum + item.marketValueCny, 0);
+  }
+
   function openNew() {
     setForm({ ...EMPTY_FORM });
+    setFormDeductCash(true);
+    setEditInitialCostNative(0);
     setEditOpen(true);
   }
 
   function openEdit(h: EnrichedHolding) {
+    setFormDeductCash(false);
+    setEditInitialCostNative((Number(h.shares) || 0) * (Number(h.avg_cost) || 0));
     setForm({
       id: h.id,
       owner: h.owner,
@@ -685,7 +712,13 @@ export function HoldingsTab({
     if (!form.symbol.trim() || !form.name.trim()) return;
     setSaving(true);
     try {
-      await onSaveHolding({
+      const sharesNum = Number(form.shares) || 0;
+      const avgCostNum = Number(form.avg_cost) || 0;
+      const parsedTags = form.tags
+        .split(/[,，\s]+/)
+        .map((t) => t.trim())
+        .filter(Boolean);
+      const payload = {
         id: form.id || undefined,
         owner: form.owner,
         platform: form.platform,
@@ -694,16 +727,19 @@ export function HoldingsTab({
         market: form.market,
         underlying_class: form.underlying_class,
         currency: form.currency,
-        shares: Number(form.shares) || 0,
-        avg_cost: Number(form.avg_cost) || 0,
+        shares: sharesNum,
+        avg_cost: avgCostNum,
         manual_price: form.manual_price.trim() ? Number(form.manual_price) : null,
         quote_symbol: form.quote_symbol.trim().toUpperCase() || form.symbol.trim().toUpperCase(),
-        tags: form.tags
-          .split(/[,，\s]+/)
-          .map((t) => t.trim())
-          .filter(Boolean),
+        tags: parsedTags,
         notes: form.notes.trim(),
         is_active: true,
+      };
+      const nextCostNative = sharesNum * avgCostNum;
+      const deductAmt = form.id ? Math.max(0, nextCostNative - editInitialCostNative) : nextCostNative;
+      await onSaveHolding(payload, {
+        deductCash: formDeductCash && isInvestmentHolding(payload) && deductAmt > 0,
+        deductAmountNative: deductAmt,
       });
       setEditOpen(false);
     } finally {
@@ -780,14 +816,18 @@ export function HoldingsTab({
     if (!txHolding) return;
     setSaving(true);
     try {
-      await onRecordTx(txHolding, {
-        tx_type: txForm.tx_type,
-        tx_date: txForm.tx_date,
-        shares: Number(txForm.shares) || 0,
-        price: Number(txForm.price) || 0,
-        fee: Number(txForm.fee) || 0,
-        thesis: txForm.thesis.trim(),
-      });
+      await onRecordTx(
+        txHolding,
+        {
+          tx_type: txForm.tx_type,
+          tx_date: txForm.tx_date,
+          shares: Number(txForm.shares) || 0,
+          price: Number(txForm.price) || 0,
+          fee: Number(txForm.fee) || 0,
+          thesis: txForm.thesis.trim(),
+        },
+        { syncCashPool: txSyncCashPool }
+      );
       setTxHolding(null);
     } finally {
       setSaving(false);
@@ -1695,6 +1735,7 @@ export function HoldingsTab({
                           title="记一笔买卖/调仓"
                           onClick={() => {
                             setTxHolding(h);
+                            setTxSyncCashPool(true);
                             setTxForm({
                               tx_type: 'buy',
                               tx_date: new Date().toISOString().slice(0, 10),
@@ -1742,6 +1783,7 @@ export function HoldingsTab({
                             title="一键清仓归档（保留历史收益与复盘记录）"
                             onClick={() => {
                               setTxHolding(h);
+                              setTxSyncCashPool(false);
                               setTxForm({
                                 tx_type: 'sell',
                                 tx_date: new Date().toISOString().slice(0, 10),
@@ -2247,6 +2289,56 @@ export function HoldingsTab({
                   className="w-full rounded-xl border border-slate-200 px-3 py-2"
                 />
               </div>
+
+              {(() => {
+                const candidate = {
+                  symbol: form.symbol,
+                  tags: form.tags.split(/[,，\s]+/).filter(Boolean),
+                  market: form.market,
+                  underlying_class: form.underlying_class,
+                  owner: form.owner,
+                  platform: form.platform,
+                };
+                if (!isInvestmentHolding(candidate)) return null;
+                const nextCostNative = (Number(form.shares) || 0) * (Number(form.avg_cost) || 0);
+                const deductNative = form.id ? Math.max(0, nextCostNative - editInitialCostNative) : nextCostNative;
+                if (form.id && deductNative <= 0) return null;
+                const poolOwner = resolveInvestmentCashPoolOwner(candidate);
+                const poolName = ownerLabel(poolOwner);
+                const poolAvailCny = getCashPoolBalanceCny(poolOwner);
+                const deductCny = deductNative * getFxToCny(form.currency, fxMap);
+                const isUs = isUsInvestmentHolding(candidate);
+                return (
+                  <div className="sm:col-span-2 rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-3.5 py-2.5 space-y-1">
+                    <label className="flex items-start gap-2 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={formDeductCash}
+                        onChange={(e) => setFormDeductCash(e.target.checked)}
+                      />
+                      <span className="text-[11px] text-slate-700 leading-relaxed">
+                        <span className="font-semibold text-slate-900">
+                          {form.id ? '同时从现金池扣除本次新增投入差额' : '同时从现金池扣除本次投资金额'}
+                        </span>
+                        （目标：
+                        <span className="font-semibold text-emerald-700">{poolName}现金池</span>
+                        {isUs ? ' · 美股自动扣共同账户' : ' · 非美股自动扣个人现金'}）
+                      </span>
+                    </label>
+                    <div className="pl-5 text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        预计扣除：{formatMoney(deductNative, form.currency, { hide })}
+                        {form.currency !== 'CNY' && deductCny > 0 ? ` (≈ ${formatMoney(deductCny, 'CNY', { hide })})` : ''}
+                      </span>
+                      <span className={deductCny > poolAvailCny ? 'text-amber-700 font-medium' : 'text-slate-500'}>
+                        {poolName}当前现金：{formatMoney(poolAvailCny, 'CNY', { hide })}
+                        {deductCny > poolAvailCny ? '（余额不足将扣至 ¥0）' : ''}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50 flex justify-end gap-2">
@@ -2289,7 +2381,11 @@ export function HoldingsTab({
                   <label className="block text-slate-600 mb-1">类型</label>
                   <select
                     value={txForm.tx_type}
-                    onChange={(e) => setTxForm({ ...txForm, tx_type: e.target.value as 'buy' | 'sell' | 'dividend' | 'adjust' })}
+                    onChange={(e) => {
+                      const nextType = e.target.value as 'buy' | 'sell' | 'dividend' | 'adjust';
+                      setTxForm({ ...txForm, tx_type: nextType });
+                      setTxSyncCashPool(nextType === 'buy');
+                    }}
                     className="w-full rounded-xl border border-slate-200 px-3 py-2 bg-white"
                   >
                     <option value="buy">买入 / 加仓</option>
@@ -2386,6 +2482,54 @@ export function HoldingsTab({
                   )}
                 </div>
               )}
+              {isInvestmentHolding(txHolding) && (txForm.tx_type === 'buy' || txForm.tx_type === 'sell') && (() => {
+                const poolOwner = resolveInvestmentCashPoolOwner(txHolding);
+                const poolName = ownerLabel(poolOwner);
+                const poolAvailCny = getCashPoolBalanceCny(poolOwner);
+                const isUs = isUsInvestmentHolding(txHolding);
+                const sh = Number(txForm.shares) || 0;
+                const px = Number(txForm.price) || 0;
+                const fee = Number(txForm.fee) || 0;
+                const rawNative = txForm.tx_type === 'buy' ? sh * px + fee : Math.max(0, sh * px - fee);
+                const rawCny = rawNative * txHolding.fxRateToCny;
+                return (
+                  <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-3 py-2.5 space-y-1">
+                    <label className="flex items-start gap-2 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={txSyncCashPool}
+                        onChange={(e) => setTxSyncCashPool(e.target.checked)}
+                      />
+                      <span className="text-[11px] text-slate-700 leading-relaxed">
+                        {txForm.tx_type === 'buy' ? (
+                          <>
+                            <span className="font-semibold text-slate-900">同步从现金池扣除本次买入金额</span>
+                            （<span className="font-semibold text-emerald-700">{poolName}现金池</span>
+                            {isUs ? ' · 美股扣共同账户' : ' · 扣个人现金'}）
+                          </>
+                        ) : (
+                          <>
+                            <span className="font-semibold text-slate-900">同时将本次卖出回款入账现金池</span>
+                            （<span className="font-semibold text-emerald-700">{poolName}现金池</span>）
+                          </>
+                        )}
+                      </span>
+                    </label>
+                    <div className="pl-5 text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        {txForm.tx_type === 'buy' ? '预计扣除：' : '预计回款：'}
+                        {formatMoney(rawNative, txHolding.currency, { hide })}
+                        {txHolding.currency !== 'CNY' && rawCny > 0 ? ` (≈ ${formatMoney(rawCny, 'CNY', { hide })})` : ''}
+                      </span>
+                      <span className={txForm.tx_type === 'buy' && rawCny > poolAvailCny ? 'text-amber-700 font-medium' : 'text-slate-500'}>
+                        {poolName}当前现金：{formatMoney(poolAvailCny, 'CNY', { hide })}
+                        {txForm.tx_type === 'buy' && rawCny > poolAvailCny ? '（不足将扣至 ¥0）' : ''}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
               <div>
                 <label className="block text-slate-600 mb-1">本次操作一句话逻辑</label>
                 <input

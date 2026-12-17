@@ -4,7 +4,12 @@ import {
   computeLiveUnitNav,
   computeRealizedPnlCny,
   enrichHoldings,
+  planCashPoolCredit,
+  planCashPoolDeduction,
+  resolveInvestmentCashPoolOwner,
   summarizePortfolio,
+  type CashPoolCreditPlan,
+  type CashPoolDeductionPlan,
 } from './calculations';
 import {
   DEMO_CASH_FLOWS,
@@ -22,6 +27,7 @@ import type {
   AppSettings,
   BenchmarkPoint,
   CashFlow,
+  CurrencyCode,
   FxRate,
   Holding,
   JournalNote,
@@ -305,6 +311,180 @@ export async function recordTransactionAndAdjustHolding(
       .eq('id', holding.id);
     if (hErr) throw new Error(hErr.message);
   }
+}
+
+export async function deductFromCashPoolForInvestment(
+  demoMode: boolean,
+  params: {
+    targetHolding: Pick<
+      Holding,
+      'owner' | 'market' | 'platform' | 'currency' | 'underlying_class' | 'symbol' | 'tags'
+    >;
+    amountNative: number;
+    currency?: CurrencyCode;
+    fxRates: FxRate[];
+  }
+): Promise<CashPoolDeductionPlan> {
+  const poolOwner = resolveInvestmentCashPoolOwner(params.targetHolding);
+
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    const plan = planCashPoolDeduction({
+      allHoldings: state.holdings,
+      targetHolding: params.targetHolding,
+      amountNative: params.amountNative,
+      currency: params.currency,
+      fxRates: params.fxRates,
+    });
+    for (const adj of plan.adjustments) {
+      const idx = state.holdings.findIndex((h) => h.id === adj.holding.id);
+      if (idx >= 0) {
+        state.holdings[idx] = {
+          ...state.holdings[idx],
+          shares: adj.nextShares,
+          is_active: adj.nextShares > 0,
+          updated_at: new Date().toISOString(),
+        };
+      }
+    }
+    if (plan.adjustments.length > 0) {
+      saveDemoState(state);
+    }
+    return plan;
+  }
+
+  const { data: ownerRows, error: fetchErr } = await supabase
+    .from('holdings')
+    .select('*')
+    .eq('owner', poolOwner)
+    .eq('is_active', true);
+  if (fetchErr) throw new Error(fetchErr.message);
+
+  const plan = planCashPoolDeduction({
+    allHoldings: (ownerRows as Holding[]) || [],
+    targetHolding: params.targetHolding,
+    amountNative: params.amountNative,
+    currency: params.currency,
+    fxRates: params.fxRates,
+  });
+
+  for (const adj of plan.adjustments) {
+    const { error: updErr } = await supabase
+      .from('holdings')
+      .update({
+        shares: adj.nextShares,
+        is_active: adj.nextShares > 0,
+      })
+      .eq('id', adj.holding.id);
+    if (updErr) throw new Error(updErr.message);
+  }
+  return plan;
+}
+
+export async function creditToCashPoolForInvestment(
+  demoMode: boolean,
+  params: {
+    targetHolding: Pick<
+      Holding,
+      'owner' | 'market' | 'platform' | 'currency' | 'underlying_class' | 'symbol' | 'tags'
+    >;
+    amountNative: number;
+    currency?: CurrencyCode;
+    fxRates: FxRate[];
+  }
+): Promise<CashPoolCreditPlan | null> {
+  const poolOwner = resolveInvestmentCashPoolOwner(params.targetHolding);
+
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    const plan = planCashPoolCredit({
+      allHoldings: state.holdings,
+      targetHolding: params.targetHolding,
+      amountNative: params.amountNative,
+      currency: params.currency,
+      fxRates: params.fxRates,
+    });
+    if (!plan) return null;
+    if (plan.existingHolding) {
+      const idx = state.holdings.findIndex((h) => h.id === plan.existingHolding!.id);
+      if (idx >= 0) {
+        state.holdings[idx] = {
+          ...state.holdings[idx],
+          shares: plan.nextShares,
+          is_active: plan.nextShares > 0,
+          updated_at: new Date().toISOString(),
+        };
+      }
+    } else {
+      const sym = `CASH_${plan.currency}`;
+      state.holdings.unshift({
+        id: `demo-cash-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        owner: plan.poolOwner,
+        platform: plan.platform,
+        symbol: sym,
+        name: `现金 (${plan.currency})`,
+        market: 'CASH',
+        underlying_class: 'CASH',
+        currency: plan.currency,
+        shares: plan.nextShares,
+        avg_cost: 1,
+        manual_price: 1,
+        quote_symbol: sym,
+        tags: ['现金储备'],
+        notes: '卖出回款自动入账',
+        is_active: true,
+        updated_at: new Date().toISOString(),
+      });
+    }
+    saveDemoState(state);
+    return plan;
+  }
+
+  const { data: ownerRows, error: fetchErr } = await supabase
+    .from('holdings')
+    .select('*')
+    .eq('owner', poolOwner);
+  if (fetchErr) throw new Error(fetchErr.message);
+
+  const plan = planCashPoolCredit({
+    allHoldings: (ownerRows as Holding[]) || [],
+    targetHolding: params.targetHolding,
+    amountNative: params.amountNative,
+    currency: params.currency,
+    fxRates: params.fxRates,
+  });
+  if (!plan) return null;
+
+  if (plan.existingHolding) {
+    const { error: updErr } = await supabase
+      .from('holdings')
+      .update({
+        shares: plan.nextShares,
+        is_active: plan.nextShares > 0,
+      })
+      .eq('id', plan.existingHolding.id);
+    if (updErr) throw new Error(updErr.message);
+  } else {
+    const sym = `CASH_${plan.currency}`;
+    const { error: insErr } = await supabase.from('holdings').insert({
+      owner: plan.poolOwner,
+      platform: plan.platform,
+      symbol: sym,
+      name: `现金 (${plan.currency})`,
+      market: 'CASH',
+      underlying_class: 'CASH',
+      currency: plan.currency,
+      shares: plan.nextShares,
+      avg_cost: 1,
+      manual_price: 1,
+      quote_symbol: sym,
+      tags: ['现金储备'],
+      notes: '卖出回款自动入账',
+      is_active: true,
+    });
+    if (insErr) throw new Error(insErr.message);
+  }
+  return plan;
 }
 
 export async function recordClosedHolding(

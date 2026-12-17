@@ -69,6 +69,207 @@ export function isInvestmentHolding(
   return true;
 }
 
+export function isUsInvestmentHolding(
+  h: Pick<Holding, 'market' | 'platform'> | { market?: string; platform?: string }
+): boolean {
+  return h.market === 'US_STOCK' || h.market === 'US_ETF' || h.platform === 'schwab';
+}
+
+/**
+ * Resolves which cash pool owner should fund an investment action:
+ * - US equities/ETFs (or Schwab): always deduct from the joint ('joint') cash pool.
+ * - All other investments (CN/HK/Fund/Gold/Private/Fixed): deduct from the investor's personal cash pool.
+ */
+export function resolveInvestmentCashPoolOwner(
+  h: Pick<Holding, 'owner' | 'market' | 'platform'>
+): OwnerKey {
+  if (isUsInvestmentHolding(h)) return 'joint';
+  return h.owner;
+}
+
+export interface CashPoolAdjustmentItem {
+  holding: Holding;
+  previousShares: number;
+  nextShares: number;
+  deductedNative: number;
+  deductedCny: number;
+}
+
+export interface CashPoolDeductionPlan {
+  poolOwner: OwnerKey;
+  requestedAmountNative: number;
+  requestedCurrency: CurrencyCode;
+  requestedAmountCny: number;
+  totalDeductedCny: number;
+  shortfallCny: number;
+  adjustments: CashPoolAdjustmentItem[];
+}
+
+export function planCashPoolDeduction(params: {
+  allHoldings: Holding[];
+  targetHolding: Pick<
+    Holding,
+    'owner' | 'market' | 'platform' | 'currency' | 'underlying_class' | 'symbol' | 'tags'
+  >;
+  amountNative: number;
+  currency?: CurrencyCode;
+  fxRates: FxRate[];
+}): CashPoolDeductionPlan {
+  const poolOwner = resolveInvestmentCashPoolOwner(params.targetHolding);
+  const requestedCurrency = (params.currency || params.targetHolding.currency || 'CNY') as CurrencyCode;
+  const fxMap = buildFxMap(params.fxRates);
+  const reqFx = getFxToCny(requestedCurrency, fxMap);
+  const safeAmt = Number.isFinite(params.amountNative) && params.amountNative > 0 ? params.amountNative : 0;
+  const requestedAmountCny = safeAmt * reqFx;
+
+  if (!isInvestmentHolding(params.targetHolding) || safeAmt <= 0) {
+    return {
+      poolOwner,
+      requestedAmountNative: safeAmt,
+      requestedCurrency,
+      requestedAmountCny,
+      totalDeductedCny: 0,
+      shortfallCny: 0,
+      adjustments: [],
+    };
+  }
+
+  const candidates = params.allHoldings.filter(
+    (h) =>
+      h.is_active &&
+      h.owner === poolOwner &&
+      (h.market === 'CASH' || h.underlying_class === 'CASH') &&
+      !isReceivableHolding(h) &&
+      !isProvidentFundHolding(h) &&
+      Number(h.shares) > 0
+  );
+
+  const priorityOf = (h: Holding): number => {
+    const sameCurrency = h.currency === requestedCurrency;
+    const samePlatform = h.platform === params.targetHolding.platform;
+    if (sameCurrency && samePlatform) return 0;
+    if (sameCurrency && h.platform === 'other') return 1;
+    if (sameCurrency) return 2;
+    if (h.currency === 'CNY' && h.platform === 'other') return 3;
+    if (h.currency === 'CNY') return 4;
+    return 5;
+  };
+
+  const sorted = [...candidates].sort((a, b) => {
+    const pa = priorityOf(a);
+    const pb = priorityOf(b);
+    if (pa !== pb) return pa - pb;
+    const valA = (Number(a.shares) || 0) * getFxToCny(a.currency, fxMap);
+    const valB = (Number(b.shares) || 0) * getFxToCny(b.currency, fxMap);
+    return valB - valA;
+  });
+
+  let remainingCny = requestedAmountCny;
+  let totalDeductedCny = 0;
+  const adjustments: CashPoolAdjustmentItem[] = [];
+
+  for (const bucket of sorted) {
+    if (remainingCny <= 1e-4) break;
+    const availNative = Math.max(0, Number(bucket.shares) || 0);
+    if (availNative <= 0) continue;
+    const bucketFx = getFxToCny(bucket.currency, fxMap);
+    const needNative = remainingCny / bucketFx;
+    const rawDeduct = Math.min(availNative, needNative);
+    const deductNative = Number(rawDeduct.toFixed(2));
+    if (deductNative <= 0) continue;
+
+    const nextShares = Math.max(0, Number((availNative - deductNative).toFixed(2)));
+    const actualDeductNative = Number((availNative - nextShares).toFixed(2));
+    const actualDeductCny = actualDeductNative * bucketFx;
+
+    adjustments.push({
+      holding: bucket,
+      previousShares: availNative,
+      nextShares,
+      deductedNative: actualDeductNative,
+      deductedCny: actualDeductCny,
+    });
+    totalDeductedCny += actualDeductCny;
+    remainingCny = Math.max(0, remainingCny - actualDeductCny);
+  }
+
+  return {
+    poolOwner,
+    requestedAmountNative: Number(safeAmt.toFixed(2)),
+    requestedCurrency,
+    requestedAmountCny: Number(requestedAmountCny.toFixed(2)),
+    totalDeductedCny: Number(totalDeductedCny.toFixed(2)),
+    shortfallCny: remainingCny > 0.01 ? Number(remainingCny.toFixed(2)) : 0,
+    adjustments,
+  };
+}
+
+export interface CashPoolCreditPlan {
+  poolOwner: OwnerKey;
+  currency: CurrencyCode;
+  platform: PlatformKey;
+  creditNative: number;
+  creditCny: number;
+  existingHolding?: Holding;
+  nextShares: number;
+}
+
+export function planCashPoolCredit(params: {
+  allHoldings: Holding[];
+  targetHolding: Pick<
+    Holding,
+    'owner' | 'market' | 'platform' | 'currency' | 'underlying_class' | 'symbol' | 'tags'
+  >;
+  amountNative: number;
+  currency?: CurrencyCode;
+  fxRates: FxRate[];
+}): CashPoolCreditPlan | null {
+  if (!isInvestmentHolding(params.targetHolding)) return null;
+  const safeAmt = Number.isFinite(params.amountNative) && params.amountNative > 0 ? params.amountNative : 0;
+  if (safeAmt <= 0) return null;
+
+  const poolOwner = resolveInvestmentCashPoolOwner(params.targetHolding);
+  const currency = (params.currency || params.targetHolding.currency || 'CNY') as CurrencyCode;
+  const fxMap = buildFxMap(params.fxRates);
+  const creditCny = Number((safeAmt * getFxToCny(currency, fxMap)).toFixed(2));
+
+  const candidates = params.allHoldings.filter(
+    (h) =>
+      h.owner === poolOwner &&
+      (h.market === 'CASH' || h.underlying_class === 'CASH') &&
+      !isReceivableHolding(h) &&
+      !isProvidentFundHolding(h) &&
+      h.currency === currency
+  );
+
+  const sorted = [...candidates].sort((a, b) => {
+    const score = (h: Holding) =>
+      (h.platform === params.targetHolding.platform ? 0 : h.platform === 'other' ? 1 : 2) +
+      (h.is_active ? 0 : 10);
+    return score(a) - score(b);
+  });
+
+  const existing = sorted[0];
+  const prevShares = existing ? Math.max(0, Number(existing.shares) || 0) : 0;
+  const creditNative = Number(safeAmt.toFixed(2));
+  const nextShares = Number((prevShares + creditNative).toFixed(2));
+  const platform: PlatformKey = existing
+    ? existing.platform
+    : isUsInvestmentHolding(params.targetHolding) && currency === 'USD'
+      ? 'schwab'
+      : 'other';
+
+  return {
+    poolOwner,
+    currency,
+    platform,
+    creditNative,
+    creditCny,
+    existingHolding: existing,
+    nextShares,
+  };
+}
+
 export function getFxToCny(currency: CurrencyCode | string, fxMap: Record<string, number>): number {
   if (currency === 'CNY') return 1;
   return fxMap[`${currency}_CNY`] || 1;

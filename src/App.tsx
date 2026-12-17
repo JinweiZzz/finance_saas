@@ -11,11 +11,13 @@ import {
   Settings,
 } from 'lucide-react';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
-import { buildFxMap, enrichHoldings, resolveFundNavDisplayWindow, resolveQuotesForUsMode, summarizePortfolio } from './lib/calculations';
+import { buildFxMap, enrichHoldings, formatMoney, isInvestmentHolding, resolveFundNavDisplayWindow, resolveQuotesForUsMode, summarizePortfolio } from './lib/calculations';
 import {
   addCashFlow,
   addNoteComment,
   batchUpdateHoldingPrices,
+  creditToCashPoolForInvestment,
+  deductFromCashPoolForInvestment,
   deleteCashFlow,
   deleteHolding,
   deleteNote,
@@ -492,20 +494,96 @@ export default function App() {
             fxMap={fxMap}
             settings={data.settings}
             prefs={prefs}
-            onSaveHolding={async (h) => {
+            onSaveHolding={async (h, options) => {
               await upsertHolding(demoMode, h);
+              let cashMsg = '';
+              if (options?.deductCash && isInvestmentHolding(h)) {
+                const deductAmt =
+                  options.deductAmountNative !== undefined
+                    ? options.deductAmountNative
+                    : (Number(h.shares) || 0) * (Number(h.avg_cost) || 0);
+                if (deductAmt > 0) {
+                  const plan = await deductFromCashPoolForInvestment(demoMode, {
+                    targetHolding: h,
+                    amountNative: deductAmt,
+                    currency: h.currency,
+                    fxRates: data.fxRates,
+                  });
+                  const poolLabel =
+                    plan.poolOwner === 'joint'
+                      ? data.settings.joint_label
+                      : plan.poolOwner === 'partner'
+                        ? data.settings.partner_label
+                        : data.settings.me_label;
+                  if (plan.totalDeductedCny > 0 && plan.shortfallCny <= 0) {
+                    cashMsg = `，已从「${poolLabel}」现金池扣除 ${formatMoney(plan.totalDeductedCny, 'CNY')}`;
+                  } else if (plan.totalDeductedCny > 0 && plan.shortfallCny > 0) {
+                    cashMsg = `，已从「${poolLabel}」现金池扣除 ${formatMoney(plan.totalDeductedCny, 'CNY')}（余额不足，尚缺 ${formatMoney(plan.shortfallCny, 'CNY')}）`;
+                  } else {
+                    cashMsg = `（「${poolLabel}」现金池暂无可扣余额）`;
+                  }
+                }
+              }
               await reload();
-              showToast('持仓已保存');
+              showToast(`持仓已保存${cashMsg}`);
             }}
             onDeleteHolding={async (id) => {
               await deleteHolding(demoMode, id);
               await reload();
               showToast('持仓已删除');
             }}
-            onRecordTx={async (h, tx) => {
+            onRecordTx={async (h, tx, options) => {
               await recordTransactionAndAdjustHolding(demoMode, h, tx, h.fxRateToCny);
+              let cashMsg = '';
+              const shouldSyncCash =
+                options?.syncCashPool !== undefined ? options.syncCashPool : tx.tx_type === 'buy';
+              if (shouldSyncCash && isInvestmentHolding(h)) {
+                if (tx.tx_type === 'buy') {
+                  const buyAmtNative = tx.shares * tx.price + (tx.fee || 0);
+                  if (buyAmtNative > 0) {
+                    const plan = await deductFromCashPoolForInvestment(demoMode, {
+                      targetHolding: h,
+                      amountNative: buyAmtNative,
+                      currency: h.currency,
+                      fxRates: data.fxRates,
+                    });
+                    const poolLabel =
+                      plan.poolOwner === 'joint'
+                        ? data.settings.joint_label
+                        : plan.poolOwner === 'partner'
+                          ? data.settings.partner_label
+                          : data.settings.me_label;
+                    if (plan.totalDeductedCny > 0 && plan.shortfallCny <= 0) {
+                      cashMsg = `，已从「${poolLabel}」现金池扣除 ${formatMoney(plan.totalDeductedCny, 'CNY')}`;
+                    } else if (plan.totalDeductedCny > 0 && plan.shortfallCny > 0) {
+                      cashMsg = `，已从「${poolLabel}」现金池扣除 ${formatMoney(plan.totalDeductedCny, 'CNY')}（余额不足，尚缺 ${formatMoney(plan.shortfallCny, 'CNY')}）`;
+                    } else {
+                      cashMsg = `（「${poolLabel}」现金池暂无可扣余额）`;
+                    }
+                  }
+                } else if (tx.tx_type === 'sell') {
+                  const proceedsNative = Math.max(0, tx.shares * tx.price - (tx.fee || 0));
+                  if (proceedsNative > 0) {
+                    const creditPlan = await creditToCashPoolForInvestment(demoMode, {
+                      targetHolding: h,
+                      amountNative: proceedsNative,
+                      currency: h.currency,
+                      fxRates: data.fxRates,
+                    });
+                    if (creditPlan) {
+                      const poolLabel =
+                        creditPlan.poolOwner === 'joint'
+                          ? data.settings.joint_label
+                          : creditPlan.poolOwner === 'partner'
+                            ? data.settings.partner_label
+                            : data.settings.me_label;
+                      cashMsg = `，回款 ${formatMoney(creditPlan.creditNative, creditPlan.currency)} 已入账「${poolLabel}」现金池`;
+                    }
+                  }
+                }
+              }
               await reload();
-              showToast('交易已入账，已实现盈亏与成本已同步更新');
+              showToast(`交易已入账${cashMsg || '，已实现盈亏与成本已同步更新'}`);
             }}
             onRecordClosedHolding={async (payload) => {
               await recordClosedHolding(demoMode, payload);

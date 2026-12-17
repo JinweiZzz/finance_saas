@@ -8,7 +8,7 @@ import {
   Trash2,
   Wand2,
 } from 'lucide-react';
-import { formatMoney, getFxToCny, isProvidentFundHolding, isReceivableHolding } from '../lib/calculations';
+import { formatMoney, getFxToCny, isInvestmentHolding, isProvidentFundHolding, isReceivableHolding, isUsInvestmentHolding, resolveInvestmentCashPoolOwner } from '../lib/calculations';
 import {
   parseRebalanceTextCommand,
   type ParsedActionKind,
@@ -31,7 +31,10 @@ interface TextRebalanceBarProps {
   settings: AppSettings;
   prefs: LocalPreferences;
   fxMap: Record<string, number>;
-  onSaveHolding: (holding: Omit<Holding, 'id'> & { id?: string }) => Promise<void>;
+  onSaveHolding: (
+    holding: Omit<Holding, 'id'> & { id?: string },
+    options?: { deductCash?: boolean; deductAmountNative?: number }
+  ) => Promise<void>;
   onRecordTx: (
     holding: EnrichedHolding,
     tx: {
@@ -41,7 +44,8 @@ interface TextRebalanceBarProps {
       price: number;
       fee: number;
       thesis: string;
-    }
+    },
+    options?: { syncCashPool?: boolean }
   ) => Promise<void>;
   onAddCashFlow: (cf: Omit<CashFlow, 'id' | 'created_at'>) => Promise<void>;
 }
@@ -67,6 +71,7 @@ export function TextRebalanceBar({
   const [inputText, setInputText] = useState('');
   const [parsing, setParsing] = useState(false);
   const [applying, setApplying] = useState(false);
+  const [autoDeductCash, setAutoDeductCash] = useState(true);
   const [actions, setActions] = useState<ProposedTextAction[]>([]);
   const [parseEngine, setParseEngine] = useState<'ai' | 'local' | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -171,14 +176,18 @@ export function TextRebalanceBar({
           if (!target) continue;
           const txType =
             act.kind === 'tx_buy' ? 'buy' : act.kind === 'tx_sell' ? 'sell' : 'dividend';
-          await onRecordTx(target, {
-            tx_type: txType,
-            tx_date: act.txDate || todayDate,
-            shares: Number(act.shares) || 0,
-            price: Number(act.price) || 0,
-            fee: Number(act.fee) || 0,
-            thesis: act.thesis || inputText.trim(),
-          });
+          await onRecordTx(
+            target,
+            {
+              tx_type: txType,
+              tx_date: act.txDate || todayDate,
+              shares: Number(act.shares) || 0,
+              price: Number(act.price) || 0,
+              fee: Number(act.fee) || 0,
+              thesis: act.thesis || inputText.trim(),
+            },
+            { syncCashPool: txType === 'buy' ? autoDeductCash : false }
+          );
         } else if (act.kind === 'update_holding' && act.holdingId && act.updates) {
           const target = holdingById.get(act.holdingId);
           if (!target) continue;
@@ -203,7 +212,7 @@ export function TextRebalanceBar({
         } else if (act.kind === 'create_holding' && act.updates?.symbol) {
           const u = act.updates;
           const symbol = act.updates.symbol.trim().toUpperCase();
-          await onSaveHolding({
+          const nextHolding = {
             owner: u.owner || 'me',
             platform: u.platform || 'other',
             symbol,
@@ -218,6 +227,9 @@ export function TextRebalanceBar({
             tags: u.tags || [],
             notes: u.notes || '',
             is_active: true,
+          };
+          await onSaveHolding(nextHolding, {
+            deductCash: autoDeductCash && isInvestmentHolding(nextHolding),
           });
         } else if (act.kind === 'cash_flow' && act.cashFlow) {
           const cf = act.cashFlow;
@@ -335,13 +347,23 @@ export function TextRebalanceBar({
                 </span>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => setActions([])}
-              className="text-[11px] text-slate-400 hover:text-slate-600 cursor-pointer"
-            >
-              清空预览
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoDeductCash}
+                  onChange={(e) => setAutoDeductCash(e.target.checked)}
+                />
+                <span>加仓/新增投资自动扣减现金池（美股扣{settings.joint_label}，其余扣个人现金）</span>
+              </label>
+              <button
+                type="button"
+                onClick={() => setActions([])}
+                className="text-[11px] text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                清空预览
+              </button>
+            </div>
           </div>
 
           <div className="space-y-2.5">
@@ -360,7 +382,19 @@ export function TextRebalanceBar({
                   nextShares > 0
                     ? (target.shares * target.avg_cost + addShares * px + (Number(act.fee) || 0)) / nextShares
                     : target.avg_cost;
-                impactText = `份额 ${target.shares.toFixed(2)} → ${nextShares.toFixed(2)} · 摊薄成本 ${target.avg_cost.toFixed(4)} → ${nextAvg.toFixed(4)}`;
+                const buyNative = addShares * px + (Number(act.fee) || 0);
+                const poolOwner = resolveInvestmentCashPoolOwner(target);
+                const poolName =
+                  poolOwner === 'joint'
+                    ? settings.joint_label
+                    : poolOwner === 'partner'
+                      ? settings.partner_label
+                      : settings.me_label;
+                const cashHint =
+                  autoDeductCash && isInvestmentHolding(target) && buyNative > 0
+                    ? ` · 扣减「${poolName}」现金池 ${formatMoney(buyNative, target.currency, { hide: prefs.hideAmounts })}${isUsInvestmentHolding(target) ? '（美股→共同账户）' : ''}`
+                    : '';
+                impactText = `份额 ${target.shares.toFixed(2)} → ${nextShares.toFixed(2)} · 摊薄成本 ${target.avg_cost.toFixed(4)} → ${nextAvg.toFixed(4)}${cashHint}`;
               } else if (target && act.kind === 'tx_sell') {
                 const sellShares = Math.min(target.shares, Number(act.shares) || 0);
                 const px = Number(act.price) || 0;
