@@ -317,4 +317,77 @@ describe('parseTextCommandsLocally', () => {
     expect(addActions[0].holdingId).toBe('hpf-p');
     expect(addActions[0].updates?.shares).toBe(64000);
   });
+
+  it('matches bond fund 004103 when user types 债权 instead of 债券', () => {
+    const alipayHoldings: EnrichedHolding[] = [
+      {
+        id: 'h-005947',
+        owner: 'me',
+        platform: 'alipay',
+        symbol: '005947',
+        name: '德邦民裕进取量化精选灵活配置混合A',
+        market: 'CN_FUND',
+        underlying_class: 'CN_EQUITY',
+        currency: 'CNY',
+        shares: 35824.56,
+        avg_cost: 1.3957,
+        tags: [],
+        is_active: true,
+        livePrice: 1.4198,
+        prevClose: 1.4198,
+        changePct: 0,
+        isEstimated: false,
+        quoteSource: 'fund',
+        fxRateToCny: 1,
+        marketValueNative: 50863.71,
+        costBasisNative: 50000.34,
+        marketValueCny: 50863.71,
+        costBasisCny: 50000.34,
+        totalPnlCny: 863.37,
+        totalPnlPct: 1.73,
+        dailyPnlCny: 0,
+        weightPct: 50,
+      },
+      {
+        id: 'h-004103',
+        owner: 'me',
+        platform: 'alipay',
+        symbol: '004103',
+        name: '中信保诚稳悦债券C',
+        market: 'CN_FUND',
+        underlying_class: 'BOND_FIXED',
+        currency: 'CNY',
+        shares: 76712.18,
+        avg_cost: 1.18,
+        tags: [],
+        is_active: true,
+        livePrice: 1.2017,
+        prevClose: 1.2017,
+        changePct: 0,
+        isEstimated: false,
+        quoteSource: 'fund',
+        fxRateToCny: 1,
+        marketValueNative: 92185.03,
+        costBasisNative: 90520.37,
+        marketValueCny: 92185.03,
+        costBasisCny: 90520.37,
+        totalPnlCny: 1664.66,
+        totalPnlPct: 1.84,
+        dailyPnlCny: 0,
+        weightPct: 50,
+      },
+    ];
+
+    const actions = parseTextCommandsLocally({
+      text: '卖出稳悦债权38343.22份',
+      holdings: alipayHoldings,
+      settings: DEMO_SETTINGS,
+      fxMap,
+      todayDate,
+    });
+    expect(actions).toHaveLength(1);
+    expect(actions[0].kind).toBe('tx_sell');
+    expect(actions[0].holdingId).toBe('h-004103');
+    expect(actions[0].shares).toBeCloseTo(38343.22, 2);
+  });
 });

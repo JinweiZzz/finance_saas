@@ -15,6 +15,7 @@ import {
   HandCoins,
   Plus,
   RefreshCcw,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   Trash2,
@@ -99,6 +100,8 @@ interface HoldingsTabProps {
   onDeleteCashFlow: (id: string) => Promise<void>;
   onOpenManualUpdate: (tab?: 'cloud' | 'prices' | 'snapshot') => void;
   onOpenSymbolNotes: (symbol: string, name: string) => void;
+  onOpenRollback?: () => void;
+  undoCount?: number;
 }
 
 const EMPTY_FORM = {
@@ -138,6 +141,8 @@ export function HoldingsTab({
   onDeleteCashFlow,
   onOpenManualUpdate,
   onOpenSymbolNotes,
+  onOpenRollback,
+  undoCount = 0,
 }: HoldingsTabProps) {
   const [platformFilter, setPlatformFilter] = useState<'all' | 'cash' | 'provident' | 'receivable' | 'closed' | PlatformKey>('all');
   const [closedModalOpen, setClosedModalOpen] = useState(false);
@@ -1143,6 +1148,22 @@ export function HoldingsTab({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onOpenRollback && (
+              <button
+                type="button"
+                onClick={onOpenRollback}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-xs font-medium text-amber-800 cursor-pointer"
+                title="回退最近误操作或撤销历史交易流水"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>回退操作</span>
+                {undoCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-amber-200/80 text-amber-900 text-[10px] font-semibold">
+                    {undoCount}
+                  </span>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onOpenManualUpdate('prices')}

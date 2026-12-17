@@ -371,6 +371,10 @@ export function TextRebalanceBar({
               const badge = KIND_BADGE[act.kind];
               const target = act.holdingId ? holdingById.get(act.holdingId) : undefined;
               const isTx = act.kind === 'tx_buy' || act.kind === 'tx_sell' || act.kind === 'tx_dividend';
+              const isOversell =
+                Boolean(target) &&
+                act.kind === 'tx_sell' &&
+                (Number(act.shares) || 0) > (target?.shares || 0) + 1e-4;
 
               // Live impact calculation for buy/sell/dividend
               let impactText = '';
@@ -410,7 +414,11 @@ export function TextRebalanceBar({
                 <div
                   key={act.id}
                   className={`rounded-xl border p-3 text-xs space-y-2.5 transition ${
-                    act.selected ? 'border-slate-200 bg-slate-50/70' : 'border-slate-100 bg-slate-50/30 opacity-60'
+                    isOversell && act.selected
+                      ? 'border-rose-300 bg-rose-50/40'
+                      : act.selected
+                        ? 'border-slate-200 bg-slate-50/70'
+                        : 'border-slate-100 bg-slate-50/30 opacity-60'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -433,6 +441,12 @@ export function TextRebalanceBar({
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
+
+                  {isOversell && target && (
+                    <div className="text-[11px] font-medium text-rose-700 bg-rose-50 border border-rose-300 rounded-lg px-2.5 py-1.5">
+                      ⚠️ 卖出份额 ({Number(act.shares || 0).toFixed(2)}) 超过「{target.name}」当前持仓 ({target.shares.toFixed(2)})，执行后该持仓将被清零！请先核对目标持仓是否匹配错误。
+                    </div>
+                  )}
 
                   {act.warning && (
                     <div className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200/70 rounded-lg px-2.5 py-1.5">

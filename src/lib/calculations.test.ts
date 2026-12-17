@@ -8,6 +8,7 @@ import {
   enrichHoldings,
   isProvidentFundHolding,
   planCashPoolCredit,
+  computeTransactionRollback,
   planCashPoolDeduction,
   resolveInvestmentCashPoolOwner,
   isReceivableHolding,
@@ -1381,5 +1382,162 @@ describe('Platform-level investment summary for 全部平台 view', () => {
     expect(creditPlan?.poolOwner).toBe('joint');
     expect(creditPlan?.existingHolding?.id).toBe('cash-joint-usd');
     expect(creditPlan?.nextShares).toBe(1250);
+  });
+});
+
+describe('computeTransactionRollback', () => {
+  const fx = [{ pair: 'USD_CNY', rate: 7.2 }, { pair: 'HKD_CNY', rate: 0.92 }];
+
+  it('restores normal sell shares and reactivates liquidated holding', () => {
+    const holding = {
+      id: 'h-bond',
+      owner: 'me' as const,
+      platform: 'alipay' as const,
+      symbol: '004103',
+      name: '中信保诚稳悦债券C',
+      market: 'CN_FUND' as const,
+      underlying_class: 'BOND_FIXED' as const,
+      currency: 'CNY' as const,
+      shares: 38368.96,
+      avg_cost: 1.18,
+      tags: [],
+      is_active: true,
+    };
+    const tx = {
+      id: 'tx-1',
+      holding_id: 'h-bond',
+      owner: 'me' as const,
+      platform: 'alipay' as const,
+      symbol: '004103',
+      name: '中信保诚稳悦债券C',
+      tx_type: 'sell' as const,
+      tx_date: '2026-12-16',
+      shares: 38343.22,
+      price: 1.2017,
+      fee: 0,
+      currency: 'CNY' as const,
+      realized_pnl_cny: 832.05,
+    };
+
+    const plan = computeTransactionRollback(tx, holding, fx);
+    expect(plan.inferredFromPnl).toBe(false);
+    expect(plan.restoredShares).toBeCloseTo(76712.18, 2);
+    expect(plan.restoredAvgCost).toBeCloseTo(1.18, 4);
+    expect(plan.restoredIsActive).toBe(true);
+    expect(plan.cashPoolDirection).toBe('deduct_from_cash');
+  });
+
+  it('detects clamped oversell on 005947 and infers original shares from realized_pnl_cny', () => {
+    const holding = {
+      id: 'h-005947',
+      owner: 'me' as const,
+      platform: 'alipay' as const,
+      symbol: '005947',
+      name: '德邦民裕进取量化精选灵活配置混合A',
+      market: 'CN_FUND' as const,
+      underlying_class: 'CN_EQUITY' as const,
+      currency: 'CNY' as const,
+      shares: 0,
+      avg_cost: 1.3957,
+      tags: [],
+      is_active: false,
+    };
+    const tx = {
+      id: 'tx-wrong',
+      holding_id: 'h-005947',
+      owner: 'me' as const,
+      platform: 'alipay' as const,
+      symbol: '005947',
+      name: '德邦民裕进取量化精选灵活配置混合A',
+      tx_type: 'sell' as const,
+      tx_date: '2026-12-16',
+      shares: 38343.22,
+      price: 1.4198,
+      fee: 0,
+      currency: 'CNY' as const,
+      realized_pnl_cny: 863.37,
+    };
+
+    const plan = computeTransactionRollback(tx, holding, fx);
+    expect(plan.inferredFromPnl).toBe(true);
+    expect(plan.restoredShares).toBeCloseTo(35824.48, 1);
+    expect(plan.restoredIsActive).toBe(true);
+    expect(plan.warning).toBeTruthy();
+  });
+
+  it('reverses buy weighted average cost and plans cash pool refund', () => {
+    // Before buy: 100 shares @ 10; bought 50 shares @ 13 + fee 5 => 150 shares @ (1000+655)/150 = 11.033333
+    const holding = {
+      id: 'h-us',
+      owner: 'me' as const,
+      platform: 'schwab' as const,
+      symbol: 'QQQ',
+      name: '纳指100ETF',
+      market: 'US_ETF' as const,
+      underlying_class: 'US_EQUITY' as const,
+      currency: 'USD' as const,
+      shares: 150,
+      avg_cost: 1655 / 150,
+      tags: [],
+      is_active: true,
+    };
+    const tx = {
+      id: 'tx-buy',
+      holding_id: 'h-us',
+      owner: 'me' as const,
+      platform: 'schwab' as const,
+      symbol: 'QQQ',
+      name: '纳指100ETF',
+      tx_type: 'buy' as const,
+      tx_date: '2026-12-16',
+      shares: 50,
+      price: 13,
+      fee: 5,
+      currency: 'USD' as const,
+    };
+
+    const plan = computeTransactionRollback(tx, holding, fx);
+    expect(plan.restoredShares).toBeCloseTo(100, 4);
+    expect(plan.restoredAvgCost).toBeCloseTo(10, 4);
+    expect(plan.cashPoolDirection).toBe('refund_to_cash');
+    expect(plan.cashPoolOwner).toBe('joint');
+    expect(plan.cashPoolAmountNative).toBeCloseTo(655, 2);
+  });
+
+  it('preserves shares and avg_cost when rolling back a dividend transaction', () => {
+    const holding = {
+      id: 'h-etf',
+      owner: 'me' as const,
+      platform: 'chuancai' as const,
+      symbol: '510300',
+      name: '沪深300ETF',
+      market: 'CN_ETF' as const,
+      underlying_class: 'CN_EQUITY' as const,
+      currency: 'CNY' as const,
+      shares: 1000,
+      avg_cost: 3.8,
+      tags: [],
+      is_active: true,
+    };
+    const tx = {
+      id: 'tx-div',
+      holding_id: 'h-etf',
+      owner: 'me' as const,
+      platform: 'chuancai' as const,
+      symbol: '510300',
+      name: '沪深300ETF',
+      tx_type: 'dividend' as const,
+      tx_date: '2026-12-16',
+      shares: 1,
+      price: 200,
+      fee: 0,
+      currency: 'CNY' as const,
+      realized_pnl_cny: 200,
+    };
+
+    const plan = computeTransactionRollback(tx, holding, fx);
+    expect(plan.restoredShares).toBe(1000);
+    expect(plan.restoredAvgCost).toBe(3.8);
+    expect(plan.cashPoolDirection).toBe('none');
   });
 });

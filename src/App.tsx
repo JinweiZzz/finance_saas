@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import {
   BookOpen,
@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   LogOut,
   RefreshCw,
+  RotateCcw,
   Settings,
 } from 'lucide-react';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
@@ -21,12 +22,14 @@ import {
   deleteCashFlow,
   deleteHolding,
   deleteNote,
+  executeOperationUndo,
   fetchLatestGithubSyncRun,
   fetchWorkspaceData,
   loadLocalPrefs,
   recordClosedHolding,
   recordTransactionAndAdjustHolding,
   resetDemoState,
+  rollbackTransactionRecord,
   saveLocalPrefs,
   saveManualSnapshotNow,
   triggerGithubQuoteSync,
@@ -43,6 +46,16 @@ import { HoldingsTab } from './components/HoldingsTab';
 import { JournalTab } from './components/JournalTab';
 import { SettingsTab } from './components/SettingsTab';
 import { ManualUpdateModal, type ManualUpdateTab } from './components/ManualUpdateModal';
+import { RollbackModal } from './components/RollbackModal';
+import {
+  clearUndoHistory,
+  loadUndoHistory,
+  pushUndoEntry,
+  removeUndoEntry,
+  toRawHolding,
+  type HoldingUndoSnapshot,
+  type OperationUndoEntry,
+} from './lib/undoHistory';
 
 type TabKey = 'overview' | 'holdings' | 'journal' | 'settings';
 
@@ -64,11 +77,23 @@ export default function App() {
   const [syncStatusText, setSyncStatusText] = useState<string | null>(null);
   const [manualModalOpen, setManualModalOpen] = useState(false);
   const [manualModalTab, setManualModalTab] = useState<ManualUpdateTab>('cloud');
-  const [toast, setToast] = useState<string | null>(null);
+  const [rollbackModalOpen, setRollbackModalOpen] = useState(false);
+  const [undoHistory, setUndoHistory] = useState<OperationUndoEntry[]>(() => loadUndoHistory());
+  const [toast, setToast] = useState<{ message: string; undoEntryId?: string } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(null), 3500);
+  const showToast = useCallback((msg: string, undoEntryId?: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast({ message: msg, undoEntryId });
+    toastTimerRef.current = window.setTimeout(
+      () => {
+        setToast(null);
+        toastTimerRef.current = null;
+      },
+      undoEntryId ? 7000 : 3500
+    );
   }, []);
 
   useEffect(() => {
@@ -308,6 +333,13 @@ export default function App() {
     );
   }
 
+  const handleUndoEntry = async (entry: OperationUndoEntry) => {
+    await executeOperationUndo(demoMode, entry);
+    setUndoHistory(removeUndoEntry(entry.id));
+    await reload();
+    showToast(`已回退：${entry.label}`);
+  };
+
   if (!data) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-500 text-sm">
@@ -418,6 +450,21 @@ export default function App() {
 
             <button
               type="button"
+              title="操作回退 / 撤销误操作"
+              onClick={() => setRollbackModalOpen(true)}
+              className="relative inline-flex items-center gap-1 px-2 py-1.5 rounded-xl hover:bg-amber-50 text-slate-600 hover:text-amber-700 text-xs font-medium cursor-pointer"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span className="hidden lg:inline">回退</span>
+              {undoHistory.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-amber-100 text-amber-800 text-[10px] font-semibold">
+                  {undoHistory.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               title={prefs.hideAmounts ? '显示金额' : '隐藏金额'}
               onClick={() => handleUpdatePrefs({ ...prefs, hideAmounts: !prefs.hideAmounts })}
               className="p-2 rounded-xl hover:bg-slate-100 text-slate-600 cursor-pointer"
@@ -447,8 +494,26 @@ export default function App() {
       </header>
 
       {toast && (
-        <div className="fixed top-16 right-4 z-50 rounded-xl bg-slate-900 text-white text-xs px-4 py-2.5 shadow-lg">
-          {toast}
+        <div className="fixed top-16 right-4 z-50 rounded-xl bg-slate-900 text-white text-xs px-4 py-2.5 shadow-lg flex items-center gap-3 max-w-md">
+          <span className="leading-relaxed">{toast.message}</span>
+          {toast.undoEntryId && (
+            <button
+              type="button"
+              onClick={() => {
+                const targetEntry = undoHistory.find((item) => item.id === toast.undoEntryId);
+                setToast(null);
+                if (targetEntry) {
+                  void handleUndoEntry(targetEntry).catch((err) => {
+                    showToast(err instanceof Error ? `回退失败：${err.message}` : '回退失败');
+                  });
+                }
+              }}
+              className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>撤销</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -495,7 +560,13 @@ export default function App() {
             settings={data.settings}
             prefs={prefs}
             onSaveHolding={async (h, options) => {
-              await upsertHolding(demoMode, h);
+              const existingBefore = h.id ? data.holdings.find((item) => item.id === h.id) : undefined;
+              const saved = await upsertHolding(demoMode, h);
+              const holdingSnaps: HoldingUndoSnapshot[] = [
+                existingBefore
+                  ? { id: existingBefore.id, existed: true, before: toRawHolding(existingBefore) }
+                  : { id: saved.id, existed: false },
+              ];
               let cashMsg = '';
               if (options?.deductCash && isInvestmentHolding(h)) {
                 const deductAmt =
@@ -509,6 +580,16 @@ export default function App() {
                     currency: h.currency,
                     fxRates: data.fxRates,
                   });
+                  for (const adj of plan.adjustments) {
+                    const beforeCash = data.holdings.find((item) => item.id === adj.holding.id) || adj.holding;
+                    if (!holdingSnaps.some((s) => s.id === beforeCash.id)) {
+                      holdingSnaps.push({
+                        id: beforeCash.id,
+                        existed: true,
+                        before: toRawHolding(beforeCash),
+                      });
+                    }
+                  }
                   const poolLabel =
                     plan.poolOwner === 'joint'
                       ? data.settings.joint_label
@@ -524,16 +605,44 @@ export default function App() {
                   }
                 }
               }
+              const { entry, history } = pushUndoEntry({
+                kind: 'holding_save',
+                label: `${existingBefore ? '修改持仓' : '新增持仓'} ${saved.name} (${saved.symbol})`,
+                detail: cashMsg ? cashMsg.replace(/^，/, '') : undefined,
+                holdings: holdingSnaps,
+                createdTransactionIds: [],
+                createdCashFlowIds: [],
+                deletedCashFlows: [],
+              });
+              setUndoHistory(history);
               await reload();
-              showToast(`持仓已保存${cashMsg}`);
+              showToast(`持仓已保存${cashMsg}`, entry.id);
             }}
             onDeleteHolding={async (id) => {
+              const existingBefore = data.holdings.find((item) => item.id === id);
               await deleteHolding(demoMode, id);
+              let undoId: string | undefined;
+              if (existingBefore) {
+                const { entry, history } = pushUndoEntry({
+                  kind: 'holding_delete',
+                  label: `删除持仓 ${existingBefore.name} (${existingBefore.symbol})`,
+                  holdings: [{ id: existingBefore.id, existed: true, before: toRawHolding(existingBefore) }],
+                  createdTransactionIds: [],
+                  createdCashFlowIds: [],
+                  deletedCashFlows: [],
+                });
+                setUndoHistory(history);
+                undoId = entry.id;
+              }
               await reload();
-              showToast('持仓已删除');
+              showToast('持仓已删除', undoId);
             }}
             onRecordTx={async (h, tx, options) => {
-              await recordTransactionAndAdjustHolding(demoMode, h, tx, h.fxRateToCny);
+              const rawBefore = data.holdings.find((item) => item.id === h.id) || h;
+              const createdTx = await recordTransactionAndAdjustHolding(demoMode, h, tx, h.fxRateToCny);
+              const holdingSnaps: HoldingUndoSnapshot[] = [
+                { id: rawBefore.id, existed: true, before: toRawHolding(rawBefore) },
+              ];
               let cashMsg = '';
               const shouldSyncCash =
                 options?.syncCashPool !== undefined ? options.syncCashPool : tx.tx_type === 'buy';
@@ -547,6 +656,16 @@ export default function App() {
                       currency: h.currency,
                       fxRates: data.fxRates,
                     });
+                    for (const adj of plan.adjustments) {
+                      const beforeCash = data.holdings.find((item) => item.id === adj.holding.id) || adj.holding;
+                      if (!holdingSnaps.some((s) => s.id === beforeCash.id)) {
+                        holdingSnaps.push({
+                          id: beforeCash.id,
+                          existed: true,
+                          before: toRawHolding(beforeCash),
+                        });
+                      }
+                    }
                     const poolLabel =
                       plan.poolOwner === 'joint'
                         ? data.settings.joint_label
@@ -571,6 +690,20 @@ export default function App() {
                       fxRates: data.fxRates,
                     });
                     if (creditPlan) {
+                      if (creditPlan.existingHolding) {
+                        const beforeCash =
+                          data.holdings.find((item) => item.id === creditPlan.existingHolding!.id) ||
+                          creditPlan.existingHolding;
+                        if (!holdingSnaps.some((s) => s.id === beforeCash.id)) {
+                          holdingSnaps.push({
+                            id: beforeCash.id,
+                            existed: true,
+                            before: toRawHolding(beforeCash),
+                          });
+                        }
+                      } else if (creditPlan.createdHoldingId) {
+                        holdingSnaps.push({ id: creditPlan.createdHoldingId, existed: false });
+                      }
                       const poolLabel =
                         creditPlan.poolOwner === 'joint'
                           ? data.settings.joint_label
@@ -582,29 +715,81 @@ export default function App() {
                   }
                 }
               }
+              const txVerb =
+                tx.tx_type === 'buy'
+                  ? '买入'
+                  : tx.tx_type === 'sell'
+                    ? '卖出'
+                    : tx.tx_type === 'dividend'
+                      ? '分红'
+                      : '调账';
+              const { entry, history } = pushUndoEntry({
+                kind: 'tx',
+                label: `${txVerb} ${h.name} (${h.symbol}) ${Number(tx.shares).toFixed(2)} 份`,
+                detail: cashMsg ? cashMsg.replace(/^，/, '') : `单价 ${tx.price} ${h.currency}`,
+                holdings: holdingSnaps,
+                createdTransactionIds: createdTx?.id ? [createdTx.id] : [],
+                createdCashFlowIds: [],
+                deletedCashFlows: [],
+              });
+              setUndoHistory(history);
               await reload();
-              showToast(`交易已入账${cashMsg || '，已实现盈亏与成本已同步更新'}`);
+              showToast(`交易已入账${cashMsg || '，已实现盈亏与成本已同步更新'}`, entry.id);
             }}
             onRecordClosedHolding={async (payload) => {
-              await recordClosedHolding(demoMode, payload);
+              const created = await recordClosedHolding(demoMode, payload);
+              const { entry, history } = pushUndoEntry({
+                kind: 'closed_holding',
+                label: `补录清仓 ${payload.name} (${payload.symbol})`,
+                holdings: created.holdingId ? [{ id: created.holdingId, existed: false }] : [],
+                createdTransactionIds: created.txId ? [created.txId] : [],
+                createdCashFlowIds: [],
+                deletedCashFlows: [],
+              });
+              setUndoHistory(history);
               await reload();
-              showToast('已清仓产品已补录，收益率与投资复盘已同步更新');
+              showToast('已清仓产品已补录，收益率与投资复盘已同步更新', entry.id);
             }}
             onAddCashFlow={async (cf) => {
-              await addCashFlow(demoMode, cf);
+              const saved = await addCashFlow(demoMode, cf);
+              const { entry, history } = pushUndoEntry({
+                kind: 'cash_flow',
+                label: `${cf.flow_type === 'withdraw' ? '资金出金' : '资金入金'} ${cf.amount} ${cf.currency}`,
+                holdings: [],
+                createdTransactionIds: [],
+                createdCashFlowIds: [saved.id],
+                deletedCashFlows: [],
+              });
+              setUndoHistory(history);
               await reload();
-              showToast('外部出入金已登记，净值曲线已自动平滑');
+              showToast('外部出入金已登记，净值曲线已自动平滑', entry.id);
             }}
             onDeleteCashFlow={async (id) => {
+              const existingCf = data.cashFlows.find((item) => item.id === id);
               await deleteCashFlow(demoMode, id);
+              let undoId: string | undefined;
+              if (existingCf) {
+                const { entry, history } = pushUndoEntry({
+                  kind: 'cash_flow',
+                  label: `删除出入金 ${existingCf.amount} ${existingCf.currency}`,
+                  holdings: [],
+                  createdTransactionIds: [],
+                  createdCashFlowIds: [],
+                  deletedCashFlows: [existingCf],
+                });
+                setUndoHistory(history);
+                undoId = entry.id;
+              }
               await reload();
-              showToast('出入金记录已删除');
+              showToast('出入金记录已删除', undoId);
             }}
             onOpenManualUpdate={openManualUpdate}
             onOpenSymbolNotes={(sym) => {
               setSymbolNoteFilter(sym);
               setTab('journal');
             }}
+            onOpenRollback={() => setRollbackModalOpen(true)}
+            undoCount={undoHistory.length}
           />
         )}
 
@@ -685,7 +870,24 @@ export default function App() {
         onUpdatePrefs={handleUpdatePrefs}
         onTriggerCloudSync={handleTriggerSync}
         onBatchSavePrices={async (updates, alsoSaveSnapshot) => {
+          const beforeSnaps: HoldingUndoSnapshot[] = updates
+            .map((u) => data.holdings.find((item) => item.id === u.holding.id) || u.holding)
+            .filter((item): item is NonNullable<typeof item> => Boolean(item))
+            .map((item) => ({ id: item.id, existed: true, before: toRawHolding(item) }));
           await batchUpdateHoldingPrices(demoMode, updates);
+          let batchUndoId: string | undefined;
+          if (beforeSnaps.length > 0) {
+            const { entry, history } = pushUndoEntry({
+              kind: 'batch_prices',
+              label: `批量更新 ${updates.length} 项净值/单价`,
+              holdings: beforeSnaps,
+              createdTransactionIds: [],
+              createdCashFlowIds: [],
+              deletedCashFlows: [],
+            });
+            setUndoHistory(history);
+            batchUndoId = entry.id;
+          }
           const fresh = await fetchWorkspaceData(demoMode);
           setData(fresh);
           if (alsoSaveSnapshot) {
@@ -701,7 +903,7 @@ export default function App() {
             });
             await reload();
           }
-          showToast(`已批量更新 ${updates.length} 项净值/单价`);
+          showToast(`已批量更新 ${updates.length} 项净值/单价`, batchUndoId);
         }}
         onSaveFxRates={async (usd, hkd) => {
           await upsertFxRate(demoMode, 'USD_CNY', usd);
@@ -710,6 +912,33 @@ export default function App() {
           showToast('汇率已更新');
         }}
         onSaveSnapshotNow={handleSaveSnapshotNow}
+      />
+
+      <RollbackModal
+        open={rollbackModalOpen}
+        onClose={() => setRollbackModalOpen(false)}
+        undoEntries={undoHistory}
+        transactions={data.transactions}
+        holdings={data.holdings}
+        fxRates={data.fxRates}
+        settings={data.settings}
+        prefs={prefs}
+        onUndoEntry={handleUndoEntry}
+        onClearUndoHistory={() => setUndoHistory(clearUndoHistory())}
+        onRollbackTransaction={async (params) => {
+          await rollbackTransactionRecord(demoMode, {
+            ...params,
+            fxRates: data.fxRates,
+          });
+          await reload();
+          showToast(
+            `已回退交易：${params.tx.name} (${params.tx.symbol})${
+              params.holding && params.tx.tx_type !== 'dividend'
+                ? `，份额已恢复为 ${params.restoredShares.toFixed(2)}`
+                : ''
+            }`
+          );
+        }}
       />
 
       <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 grid grid-cols-4 px-2 py-1.5">

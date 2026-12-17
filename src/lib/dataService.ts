@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { toRawHolding, type OperationUndoEntry } from './undoHistory';
 import {
   buildFxMap,
   computeLiveUnitNav,
@@ -243,7 +244,7 @@ export async function recordTransactionAndAdjustHolding(
   holding: Holding,
   tx: Omit<Transaction, 'id' | 'holding_id' | 'owner' | 'platform' | 'symbol' | 'name' | 'currency' | 'realized_pnl_cny'>,
   fxRateToCny = 1
-): Promise<void> {
+): Promise<Transaction> {
   const curShares = Number(holding.shares) || 0;
   const curCost = Number(holding.avg_cost) || 0;
   let newShares = curShares;
@@ -278,7 +279,12 @@ export async function recordTransactionAndAdjustHolding(
 
   if (demoMode || !supabase) {
     const state = loadDemoState();
-    state.transactions.unshift({ ...txPayload, id: `tx-${Date.now()}`, created_at: new Date().toISOString() });
+    const createdTx: Transaction = {
+      ...txPayload,
+      id: `tx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      created_at: new Date().toISOString(),
+    };
+    state.transactions.unshift(createdTx);
     const idx = state.holdings.findIndex((h) => h.id === holding.id);
     if (idx >= 0) {
       state.holdings[idx] = {
@@ -289,13 +295,18 @@ export async function recordTransactionAndAdjustHolding(
       };
     }
     saveDemoState(state);
-    return;
+    return createdTx;
   }
 
-  let { error: txErr } = await supabase.from('transactions').insert(txPayload);
+  let { data: insertedTx, error: txErr } = await supabase
+    .from('transactions')
+    .insert(txPayload)
+    .select()
+    .single();
   if (txErr && txErr.message.includes('realized_pnl_cny')) {
     const { realized_pnl_cny: _omit, ...legacyPayload } = txPayload;
-    const retry = await supabase.from('transactions').insert(legacyPayload);
+    const retry = await supabase.from('transactions').insert(legacyPayload).select().single();
+    insertedTx = retry.data;
     txErr = retry.error;
   }
   if (txErr) throw new Error(txErr.message);
@@ -311,6 +322,8 @@ export async function recordTransactionAndAdjustHolding(
       .eq('id', holding.id);
     if (hErr) throw new Error(hErr.message);
   }
+
+  return (insertedTx as Transaction) || { ...txPayload, id: `tx-${Date.now()}` };
 }
 
 export async function deductFromCashPoolForInvestment(
@@ -392,7 +405,7 @@ export async function creditToCashPoolForInvestment(
     currency?: CurrencyCode;
     fxRates: FxRate[];
   }
-): Promise<CashPoolCreditPlan | null> {
+): Promise<(CashPoolCreditPlan & { createdHoldingId?: string }) | null> {
   const poolOwner = resolveInvestmentCashPoolOwner(params.targetHolding);
 
   if (demoMode || !supabase) {
@@ -417,8 +430,9 @@ export async function creditToCashPoolForInvestment(
       }
     } else {
       const sym = `CASH_${plan.currency}`;
+      const newCashId = `demo-cash-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       state.holdings.unshift({
-        id: `demo-cash-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: newCashId,
         owner: plan.poolOwner,
         platform: plan.platform,
         symbol: sym,
@@ -435,6 +449,8 @@ export async function creditToCashPoolForInvestment(
         is_active: true,
         updated_at: new Date().toISOString(),
       });
+      saveDemoState(state);
+      return { ...plan, createdHoldingId: newCashId };
     }
     saveDemoState(state);
     return plan;
@@ -466,23 +482,28 @@ export async function creditToCashPoolForInvestment(
     if (updErr) throw new Error(updErr.message);
   } else {
     const sym = `CASH_${plan.currency}`;
-    const { error: insErr } = await supabase.from('holdings').insert({
-      owner: plan.poolOwner,
-      platform: plan.platform,
-      symbol: sym,
-      name: `现金 (${plan.currency})`,
-      market: 'CASH',
-      underlying_class: 'CASH',
-      currency: plan.currency,
-      shares: plan.nextShares,
-      avg_cost: 1,
-      manual_price: 1,
-      quote_symbol: sym,
-      tags: ['现金储备'],
-      notes: '卖出回款自动入账',
-      is_active: true,
-    });
+    const { data: createdCash, error: insErr } = await supabase
+      .from('holdings')
+      .insert({
+        owner: plan.poolOwner,
+        platform: plan.platform,
+        symbol: sym,
+        name: `现金 (${plan.currency})`,
+        market: 'CASH',
+        underlying_class: 'CASH',
+        currency: plan.currency,
+        shares: plan.nextShares,
+        avg_cost: 1,
+        manual_price: 1,
+        quote_symbol: sym,
+        tags: ['现金储备'],
+        notes: '卖出回款自动入账',
+        is_active: true,
+      })
+      .select()
+      .single();
     if (insErr) throw new Error(insErr.message);
+    return { ...plan, createdHoldingId: (createdCash as Holding | null)?.id };
   }
   return plan;
 }
@@ -505,7 +526,7 @@ export async function recordClosedHolding(
     realized_pnl_cny: number;
     thesis: string;
   }
-): Promise<void> {
+): Promise<{ holdingId: string; txId: string }> {
   const cleanSymbol = payload.symbol.trim().toUpperCase();
   const cleanName = payload.name.trim();
   const holdingPayload: Omit<Holding, 'id'> = {
@@ -529,8 +550,9 @@ export async function recordClosedHolding(
     const state = loadDemoState();
     const holdingId = `demo-closed-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     state.holdings.unshift({ ...holdingPayload, id: holdingId, updated_at: new Date().toISOString() });
+    const txId = `tx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     state.transactions.unshift({
-      id: `tx-${Date.now()}`,
+      id: txId,
       holding_id: holdingId,
       owner: payload.owner,
       platform: payload.platform,
@@ -547,7 +569,7 @@ export async function recordClosedHolding(
       created_at: new Date().toISOString(),
     });
     saveDemoState(state);
-    return;
+    return { holdingId, txId };
   }
 
   const { data: createdHolding, error: hErr } = await supabase
@@ -573,13 +595,22 @@ export async function recordClosedHolding(
     thesis: payload.thesis.trim() || '历史清仓补录',
   };
 
-  let { error: txErr } = await supabase.from('transactions').insert(txPayload);
+  let { data: insertedTx, error: txErr } = await supabase
+    .from('transactions')
+    .insert(txPayload)
+    .select()
+    .single();
   if (txErr && txErr.message.includes('realized_pnl_cny')) {
     const { realized_pnl_cny: _omit, ...legacyPayload } = txPayload;
-    const retry = await supabase.from('transactions').insert(legacyPayload);
+    const retry = await supabase.from('transactions').insert(legacyPayload).select().single();
+    insertedTx = retry.data;
     txErr = retry.error;
   }
   if (txErr) throw new Error(txErr.message);
+  return {
+    holdingId: (createdHolding as Holding).id,
+    txId: (insertedTx as Transaction | null)?.id || '',
+  };
 }
 
 export async function addCashFlow(
@@ -939,4 +970,153 @@ export async function fetchLatestGithubSyncRun(prefs: LocalPreferences): Promise
     updated_at: run.updated_at,
     html_url: run.html_url,
   };
+}
+
+
+export async function executeOperationUndo(
+  demoMode: boolean,
+  entry: OperationUndoEntry
+): Promise<void> {
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    if (entry.createdTransactionIds.length > 0) {
+      const txSet = new Set(entry.createdTransactionIds);
+      state.transactions = state.transactions.filter((t) => !txSet.has(t.id));
+    }
+    if (entry.createdCashFlowIds.length > 0) {
+      const cfSet = new Set(entry.createdCashFlowIds);
+      state.cashFlows = state.cashFlows.filter((cf) => !cfSet.has(cf.id));
+    }
+    if (entry.deletedCashFlows.length > 0) {
+      for (const cf of entry.deletedCashFlows) {
+        if (!state.cashFlows.some((item) => item.id === cf.id)) {
+          state.cashFlows.unshift(cf);
+        }
+      }
+    }
+    for (const snap of entry.holdings) {
+      if (!snap.existed) {
+        state.holdings = state.holdings.filter((h) => h.id !== snap.id);
+      } else if (snap.before) {
+        const clean = toRawHolding(snap.before);
+        const idx = state.holdings.findIndex((h) => h.id === snap.id);
+        if (idx >= 0) state.holdings[idx] = clean;
+        else state.holdings.unshift(clean);
+      }
+    }
+    saveDemoState(state);
+    return;
+  }
+
+  if (entry.createdTransactionIds.length > 0) {
+    const ids = entry.createdTransactionIds.filter(Boolean);
+    if (ids.length > 0) {
+      const { error } = await supabase.from('transactions').delete().in('id', ids);
+      if (error) throw new Error(error.message);
+    }
+  }
+
+  if (entry.createdCashFlowIds.length > 0) {
+    const ids = entry.createdCashFlowIds.filter(Boolean);
+    if (ids.length > 0) {
+      const { error } = await supabase.from('cash_flows').delete().in('id', ids);
+      if (error) throw new Error(error.message);
+    }
+  }
+
+  if (entry.deletedCashFlows.length > 0) {
+    const { error } = await supabase.from('cash_flows').upsert(entry.deletedCashFlows);
+    if (error) throw new Error(error.message);
+  }
+
+  for (const snap of entry.holdings) {
+    if (!snap.existed) {
+      if (!snap.id) continue;
+      const { error } = await supabase.from('holdings').delete().eq('id', snap.id);
+      if (error) throw new Error(error.message);
+    } else if (snap.before) {
+      const clean = toRawHolding(snap.before);
+      const { error } = await supabase.from('holdings').upsert(clean);
+      if (error) throw new Error(error.message);
+    }
+  }
+}
+
+export async function rollbackTransactionRecord(
+  demoMode: boolean,
+  params: {
+    tx: Transaction;
+    holding: Holding | null;
+    restoredShares: number;
+    restoredAvgCost: number;
+    restoredIsActive: boolean;
+    syncCashPool?: boolean;
+    cashPoolDirection?: 'none' | 'refund_to_cash' | 'deduct_from_cash';
+    cashPoolAmountNative?: number;
+    fxRates: FxRate[];
+  }
+): Promise<{ cashPoolResult?: CashPoolCreditPlan | CashPoolDeductionPlan | null }> {
+  const { tx, holding } = params;
+  const nextShares = Number(Math.max(0, params.restoredShares).toFixed(6));
+  const nextAvgCost = Number(Math.max(0, params.restoredAvgCost).toFixed(6));
+  const nextActive = params.restoredIsActive && nextShares > 0;
+
+  if (demoMode || !supabase) {
+    const state = loadDemoState();
+    state.transactions = state.transactions.filter((item) => item.id !== tx.id);
+    if (holding && tx.tx_type !== 'dividend') {
+      const idx = state.holdings.findIndex((h) => h.id === holding.id);
+      if (idx >= 0) {
+        state.holdings[idx] = {
+          ...state.holdings[idx],
+          shares: nextShares,
+          avg_cost: nextAvgCost,
+          is_active: nextActive,
+          updated_at: new Date().toISOString(),
+        };
+      }
+    }
+    saveDemoState(state);
+  } else {
+    const { error: delErr } = await supabase.from('transactions').delete().eq('id', tx.id);
+    if (delErr) throw new Error(delErr.message);
+
+    if (holding && tx.tx_type !== 'dividend') {
+      const { error: updErr } = await supabase
+        .from('holdings')
+        .update({
+          shares: nextShares,
+          avg_cost: nextAvgCost,
+          is_active: nextActive,
+        })
+        .eq('id', holding.id);
+      if (updErr) throw new Error(updErr.message);
+    }
+  }
+
+  let cashPoolResult: CashPoolCreditPlan | CashPoolDeductionPlan | null = null;
+  if (
+    params.syncCashPool &&
+    holding &&
+    params.cashPoolAmountNative &&
+    params.cashPoolAmountNative > 0
+  ) {
+    if (params.cashPoolDirection === 'refund_to_cash') {
+      cashPoolResult = await creditToCashPoolForInvestment(demoMode, {
+        targetHolding: holding,
+        amountNative: params.cashPoolAmountNative,
+        currency: tx.currency,
+        fxRates: params.fxRates,
+      });
+    } else if (params.cashPoolDirection === 'deduct_from_cash') {
+      cashPoolResult = await deductFromCashPoolForInvestment(demoMode, {
+        targetHolding: holding,
+        amountNative: params.cashPoolAmountNative,
+        currency: tx.currency,
+        fxRates: params.fxRates,
+      });
+    }
+  }
+
+  return { cashPoolResult };
 }

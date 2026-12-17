@@ -2033,3 +2033,171 @@ export function buildPlatformInvestmentSummaries(params: {
 
   return rows.sort((a, b) => b.marketValueCny - a.marketValueCny || Math.abs(b.totalPnlCny) - Math.abs(a.totalPnlCny));
 }
+
+
+export interface TransactionRollbackPlan {
+  tx: Transaction;
+  holding: Holding | null;
+  canRestoreHolding: boolean;
+  currentShares: number;
+  currentAvgCost: number;
+  restoredShares: number;
+  restoredAvgCost: number;
+  restoredIsActive: boolean;
+  inferredFromPnl: boolean;
+  inferredSoldShares?: number;
+  cashPoolDirection: 'none' | 'refund_to_cash' | 'deduct_from_cash';
+  cashPoolAmountNative: number;
+  cashPoolOwner: OwnerKey;
+  note?: string;
+  warning?: string;
+}
+
+export function computeTransactionRollback(
+  tx: Transaction,
+  holding: Holding | null,
+  fxRates: FxRate[]
+): TransactionRollbackPlan {
+  const fxMap = buildFxMap(fxRates);
+  const fx = getFxToCny(tx.currency, fxMap);
+  const txShares = Math.max(0, Number(tx.shares) || 0);
+  const txPrice = Math.max(0, Number(tx.price) || 0);
+  const txFee = Math.max(0, Number(tx.fee) || 0);
+  const cashPoolOwner = holding ? resolveInvestmentCashPoolOwner(holding) : tx.owner;
+
+  if (!holding) {
+    return {
+      tx,
+      holding: null,
+      canRestoreHolding: false,
+      currentShares: 0,
+      currentAvgCost: 0,
+      restoredShares: 0,
+      restoredAvgCost: 0,
+      restoredIsActive: false,
+      inferredFromPnl: false,
+      cashPoolDirection: 'none',
+      cashPoolAmountNative: 0,
+      cashPoolOwner,
+      warning: '未找到该笔交易关联的持仓记录，回退将仅删除该条交易流水。',
+    };
+  }
+
+  const currentShares = Math.max(0, Number(holding.shares) || 0);
+  const currentAvgCost = Number(holding.avg_cost) || 0;
+
+  if (tx.tx_type === 'sell') {
+    let sharesToAddBack = txShares;
+    let inferredFromPnl = false;
+    let inferredSoldShares: number | undefined;
+    let warning: string | undefined;
+
+    if (
+      currentShares <= 1e-6 &&
+      tx.realized_pnl_cny != null &&
+      Number.isFinite(Number(tx.realized_pnl_cny)) &&
+      Math.abs(txPrice - currentAvgCost) > 1e-6 &&
+      fx > 0
+    ) {
+      const recordedPnlCny = Number(tx.realized_pnl_cny);
+      const expectedPnlIfFullTx = ((txPrice - currentAvgCost) * txShares - txFee) * fx;
+      if (Math.abs(expectedPnlIfFullTx - recordedPnlCny) > 1.0) {
+        const inferredSold = (recordedPnlCny / fx + txFee) / (txPrice - currentAvgCost);
+        if (Number.isFinite(inferredSold) && inferredSold > 0 && inferredSold < txShares - 1e-3) {
+          sharesToAddBack = Number(inferredSold.toFixed(4));
+          inferredFromPnl = true;
+          inferredSoldShares = sharesToAddBack;
+          warning = `检测到该笔卖出份额 (${txShares.toFixed(2)}) 大于卖出前原持仓并触发了清零截断；已根据落袋盈亏自动推算原持仓约为 ${sharesToAddBack.toFixed(2)} 份，您可在下方核对微调后确认回退。`;
+        }
+      }
+    }
+
+    const restoredShares = Number((currentShares + sharesToAddBack).toFixed(6));
+    const proceedsNative = Number(Math.max(0, sharesToAddBack * txPrice - txFee).toFixed(4));
+
+    return {
+      tx,
+      holding,
+      canRestoreHolding: true,
+      currentShares,
+      currentAvgCost,
+      restoredShares,
+      restoredAvgCost: currentAvgCost,
+      restoredIsActive: restoredShares > 0,
+      inferredFromPnl,
+      inferredSoldShares,
+      cashPoolDirection:
+        isInvestmentHolding(holding) && proceedsNative > 0 ? 'deduct_from_cash' : 'none',
+      cashPoolAmountNative: proceedsNative,
+      cashPoolOwner,
+      warning,
+    };
+  }
+
+  if (tx.tx_type === 'buy') {
+    const restoredShares = Number(Math.max(0, currentShares - txShares).toFixed(6));
+    let restoredAvgCost = currentAvgCost;
+    if (restoredShares > 1e-6) {
+      const prevTotalCost = currentShares * currentAvgCost - txShares * txPrice - txFee;
+      if (prevTotalCost > 0) {
+        restoredAvgCost = Number((prevTotalCost / restoredShares).toFixed(6));
+      }
+    }
+    const refundNative = Number((txShares * txPrice + txFee).toFixed(4));
+    const warning =
+      txShares > currentShares + 1e-4
+        ? `当前持仓份额 (${currentShares.toFixed(2)}) 小于该笔买入份额 (${txShares.toFixed(2)})，回退后份额将归零，请核对。`
+        : undefined;
+
+    return {
+      tx,
+      holding,
+      canRestoreHolding: true,
+      currentShares,
+      currentAvgCost,
+      restoredShares,
+      restoredAvgCost,
+      restoredIsActive: restoredShares > 0,
+      inferredFromPnl: false,
+      cashPoolDirection:
+        isInvestmentHolding(holding) && refundNative > 0 ? 'refund_to_cash' : 'none',
+      cashPoolAmountNative: refundNative,
+      cashPoolOwner,
+      warning,
+    };
+  }
+
+  if (tx.tx_type === 'dividend') {
+    return {
+      tx,
+      holding,
+      canRestoreHolding: true,
+      currentShares,
+      currentAvgCost,
+      restoredShares: currentShares,
+      restoredAvgCost: currentAvgCost,
+      restoredIsActive: holding.is_active,
+      inferredFromPnl: false,
+      cashPoolDirection: 'none',
+      cashPoolAmountNative: 0,
+      cashPoolOwner,
+      note: '将删除该笔分红流水，不影响持仓份额与成本价。',
+    };
+  }
+
+  return {
+    tx,
+    holding,
+    canRestoreHolding: true,
+    currentShares,
+    currentAvgCost,
+    restoredShares: currentShares,
+    restoredAvgCost: currentAvgCost,
+    restoredIsActive: holding.is_active,
+    inferredFromPnl: false,
+    cashPoolDirection: 'none',
+    cashPoolAmountNative: 0,
+    cashPoolOwner,
+    warning: '该类型为调账流水，无法自动推算调整前份额；可在下方直接填写需要恢复的目标份额。',
+  };
+}

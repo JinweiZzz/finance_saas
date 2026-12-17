@@ -169,18 +169,22 @@ function scoreHoldingMatch(
   const normClause = normalizeStr(clause);
   const normSym = normalizeStr(holding.symbol);
   const normName = normalizeStr(holding.name);
+  const effectiveClause =
+    holding.underlying_class === 'BOND_FIXED' || normName.includes('债券')
+      ? normClause.replace(/债权/g, '债券')
+      : normClause;
   let score = 0;
 
   if (normSym.length >= 2) {
     const symRegex = new RegExp(`(^|[^a-z0-9])${holding.symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9]|$)`, 'i');
     if (symRegex.test(clause)) {
       score += 110;
-    } else if (normSym.length >= 4 && normClause.includes(normSym)) {
+    } else if (normSym.length >= 4 && effectiveClause.includes(normSym)) {
       score += 95;
     }
   }
 
-  if (normName.length >= 2 && normClause.includes(normName)) {
+  if (normName.length >= 2 && effectiveClause.includes(normName)) {
     score += 100;
   } else if (normName.length >= 2) {
     // Longest shared substring (length >= 2)
@@ -188,7 +192,7 @@ function scoreHoldingMatch(
     for (let i = 0; i < normName.length; i += 1) {
       for (let len = 2; len <= normName.length - i; len += 1) {
         const sub = normName.slice(i, i + len);
-        if (normClause.includes(sub) && len > longest) {
+        if (effectiveClause.includes(sub) && len > longest) {
           longest = len;
         }
       }
@@ -201,7 +205,7 @@ function scoreHoldingMatch(
   // Domain alias matching
   for (const [key, aliases] of DOMAIN_ALIASES) {
     const group = [key, ...aliases];
-    const clauseHits = group.some((w) => normClause.includes(normalizeStr(w)));
+    const clauseHits = group.some((w) => effectiveClause.includes(normalizeStr(w)));
     const holdingHits = group.some(
       (w) => normName.includes(normalizeStr(w)) || normSym.includes(normalizeStr(w))
     );
@@ -844,11 +848,11 @@ export async function parseTextCommandsWithAI(params: {
     JSON.stringify(holdingContext),
     '',
     '支持的 action kind：',
-    '1. "tx_buy" | "tx_sell" | "tx_dividend"：对已有持仓做加仓/减仓/清仓/分红。字段：',
-    '   {"kind":"tx_buy","holding_id":"已有id","tx_date":"YYYY-MM-DD","shares":数量,"price":成交单价(标的计价币种),"amount_native":成交金额(标的计价币种),"fee":0,"thesis":"一句话说明","summary":"中文摘要","warning":"可选提醒"}',
-    '   注意：如果用户只说了金额（例如“多买入了1000元”），请用该持仓的 live_price 自动算出 shares = amount_native / live_price（如币种不同请先用汇率折算到标的币种），并在 warning 里注明“按参考价折算份额”。',
+    '1. "tx_buy" | "tx_sell" | "tx_dividend"：对已有持仓做加仓/减仓/清仓/分红。必须同时返回准确的 holding_id、symbol 和 name 以便校验。字段：',
+    '   {"kind":"tx_buy","holding_id":"已有id","symbol":"标的代码","name":"标的名称","tx_date":"YYYY-MM-DD","shares":数量,"price":成交单价(标的计价币种),"amount_native":成交金额(标的计价币种),"fee":0,"thesis":"一句话说明","summary":"中文摘要","warning":"可选提醒"}',
+    '   注意：如果用户只说了金额（例如“多买入了1000元”），请用该持仓的 live_price 自动算出 shares = amount_native / live_price（如币种不同请先用汇率折算到标的币种），并在 warning 里注明“按参考价折算份额”。如果用户把“债券”口误写成“债权”，请优先匹配债券基金名称。',
     '2. "update_holding"：直接修改持仓属性（如更新私募净值 manual_price、修改成本 avg_cost、修改份额 shares、修改备注 notes、改归属 owner）。字段：',
-    '   {"kind":"update_holding","holding_id":"已有id","updates":{"manual_price":1.198,"avg_cost":...,"shares":...,"notes":"...","owner":"me"},"summary":"中文摘要"}',
+    '   {"kind":"update_holding","holding_id":"已有id","symbol":"标的代码","name":"标的名称","updates":{"manual_price":1.198,"avg_cost":...,"shares":...,"notes":"...","owner":"me"},"summary":"中文摘要"}',
     '3. "create_holding"：用户买入了当前持仓列表中完全不存在的新标的。字段：',
     '   {"kind":"create_holding","updates":{"symbol":"代码","name":"名称","owner":"me","platform":"chuancai|gtht|chengqi|schwab|alipay|invesco|jd_gold|hsbc_hk|other","shares":数量,"avg_cost":成本单价,"notes":"备注"},"summary":"中文摘要"}',
     '4. "cash_flow"：外部资金转入投资池或提现消费（内部换股不是 cash_flow）。字段：',
@@ -887,6 +891,65 @@ export async function parseTextCommandsWithAI(params: {
   const holdingById = new Map(params.holdings.map((h) => [h.id, h]));
   const parsed: ProposedTextAction[] = [];
 
+  const resolveAiTarget = (
+    raw: Record<string, unknown>,
+    itemCount: number
+  ): { holding: EnrichedHolding | null; warning?: string } => {
+    const hid = String(raw.holding_id || '').trim();
+    const rawSym = String(raw.symbol || '').trim().toUpperCase();
+    const rawName = String(raw.name || '').trim();
+    const byId = hid ? holdingById.get(hid) : undefined;
+
+    const candidateText =
+      itemCount === 1
+        ? params.text
+        : [rawName, rawSym, String(raw.thesis || ''), String(raw.summary || '')].filter(Boolean).join(' ');
+    const hintedOwner = detectOwner(candidateText, params.settings);
+    const hintedPlatform = detectPlatform(candidateText);
+
+    if (rawSym) {
+      const symMatches = params.holdings.filter((item) => item.symbol.trim().toUpperCase() === rawSym);
+      if (symMatches.length === 1 && (!byId || byId.id !== symMatches[0].id)) {
+        const picked = symMatches[0];
+        return {
+          holding: picked,
+          warning: byId
+            ? `AI 返回的 holding_id 与代码 ${rawSym} 不一致，已自动校正为「${picked.name}」，请核对`
+            : undefined,
+        };
+      }
+    }
+
+    const bestLocal = findBestHolding(candidateText, params.holdings, hintedOwner, hintedPlatform);
+    if (byId) {
+      const byIdScore = scoreHoldingMatch(candidateText, byId, hintedOwner, hintedPlatform);
+      const nameMismatch =
+        rawName.length >= 2 &&
+        !normalizeStr(byId.name).includes(normalizeStr(rawName)) &&
+        !normalizeStr(rawName).includes(normalizeStr(byId.name));
+      if (
+        bestLocal.holding &&
+        bestLocal.holding.id !== byId.id &&
+        bestLocal.score >= 60 &&
+        (byIdScore < 38 || nameMismatch)
+      ) {
+        return {
+          holding: bestLocal.holding,
+          warning: `AI 原匹配「${byId.name}」与指令文字不符，已自动校正为「${bestLocal.holding.name}」，请核对`,
+        };
+      }
+      return { holding: byId };
+    }
+
+    if (bestLocal.holding) {
+      return {
+        holding: bestLocal.holding,
+        warning: `已按文字匹配到「${bestLocal.holding.name}」，请核对`,
+      };
+    }
+    return { holding: null };
+  };
+
   rawItems.forEach((raw, idx) => {
     const kind = String(raw.kind || '') as ParsedActionKind;
     if (!['tx_buy', 'tx_sell', 'tx_dividend', 'update_holding', 'create_holding', 'cash_flow'].includes(kind)) {
@@ -894,10 +957,11 @@ export async function parseTextCommandsWithAI(params: {
     }
 
     if (kind === 'tx_buy' || kind === 'tx_sell' || kind === 'tx_dividend') {
-      const hid = String(raw.holding_id || '');
-      const h = holdingById.get(hid);
+      const resolved = resolveAiTarget(raw, rawItems.length);
+      const h = resolved.holding;
       if (!h) return;
-      const price = Number(raw.price) > 0 ? Number(raw.price) : h.livePrice || h.avg_cost || 1;
+      const useFallbackPrice = resolved.warning !== undefined || !(Number(raw.price) > 0);
+      const price = useFallbackPrice ? h.livePrice || h.avg_cost || 1 : Number(raw.price);
       let shares = Number(raw.shares) || 0;
       let amountNative = Number(raw.amount_native) || 0;
       if (shares <= 0 && amountNative > 0 && price > 0) {
@@ -905,8 +969,19 @@ export async function parseTextCommandsWithAI(params: {
       }
       if (amountNative <= 0 && shares > 0) {
         amountNative = shares * price;
+      } else if (resolved.warning && shares > 0) {
+        amountNative = shares * price;
       }
       if (shares <= 0) return;
+
+      const warnings: string[] = [];
+      if (raw.warning) warnings.push(String(raw.warning));
+      if (resolved.warning) warnings.push(resolved.warning);
+      if (kind === 'tx_sell' && shares > h.shares + 1e-4) {
+        warnings.push(
+          `卖出份额 (${shares.toFixed(2)}) 超过「${h.name}」当前持仓 (${h.shares.toFixed(2)})，请核对是否匹配错标的`
+        );
+      }
 
       parsed.push({
         id: makeId('ai-tx', idx),
@@ -920,15 +995,17 @@ export async function parseTextCommandsWithAI(params: {
         amountNative: Number(amountNative.toFixed(2)),
         fee: Number(raw.fee) || 0,
         thesis: String(raw.thesis || params.text),
-        warning: raw.warning ? String(raw.warning) : undefined,
-        summary: String(raw.summary || `${h.name} ${kind}`),
+        warning: warnings.length > 0 ? warnings.join('；') : undefined,
+        summary: resolved.warning
+          ? `${kind === 'tx_sell' ? '卖出/减仓' : kind === 'tx_buy' ? '买入/加仓' : '分红'} ${h.name} ${Number(shares.toFixed(4))} 份`
+          : String(raw.summary || `${h.name} ${kind}`),
       });
       return;
     }
 
     if (kind === 'update_holding') {
-      const hid = String(raw.holding_id || '');
-      const h = holdingById.get(hid);
+      const resolved = resolveAiTarget(raw, rawItems.length);
+      const h = resolved.holding;
       if (!h || !raw.updates || typeof raw.updates !== 'object') return;
       const u = raw.updates as Record<string, unknown>;
       const updates: NonNullable<ProposedTextAction['updates']> = {};
@@ -939,6 +1016,10 @@ export async function parseTextCommandsWithAI(params: {
       if (u.owner === 'me' || u.owner === 'partner' || u.owner === 'joint') updates.owner = u.owner;
       if (Object.keys(updates).length === 0) return;
 
+      const warnings: string[] = [];
+      if (raw.warning) warnings.push(String(raw.warning));
+      if (resolved.warning) warnings.push(resolved.warning);
+
       parsed.push({
         id: makeId('ai-upd', idx),
         selected: true,
@@ -946,8 +1027,8 @@ export async function parseTextCommandsWithAI(params: {
         sourceEngine: 'ai',
         holdingId: h.id,
         updates,
-        warning: raw.warning ? String(raw.warning) : undefined,
-        summary: String(raw.summary || `更新 ${h.name}`),
+        warning: warnings.length > 0 ? warnings.join('；') : undefined,
+        summary: resolved.warning ? `更新 ${h.name}` : String(raw.summary || `更新 ${h.name}`),
       });
       return;
     }
