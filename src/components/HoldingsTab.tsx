@@ -1657,14 +1657,16 @@ export function HoldingsTab({
                       className="py-3 px-3 text-right whitespace-nowrap"
                       title={
                         h.isNavPending
-                          ? `待出 ${navWindow.expectedNavDate} 官方净值 ｜ 最近已知净值：${h.livePrice.toFixed(h.livePrice < 10 ? 4 : 2)}${h.quoteNavDate ? ` (${h.quoteNavDate})` : ''} ｜ 来源：${h.quoteSource}`
+                          ? `待出 ${h.expectedNavDate || navWindow.expectedNavDate} 官方净值 ｜ 最近已知净值：${h.livePrice.toFixed(h.livePrice < 10 ? 4 : 2)}${h.quoteNavDate ? ` (${h.quoteNavDate})` : ''} ｜ 来源：${h.quoteSource}`
                           : `价格来源：${h.quoteSource}${h.quoteNavDate ? ` ｜ 净值日期：${h.quoteNavDate}` : ''}${h.quoteUpdatedAt ? ` ｜ 更新：${h.quoteUpdatedAt.slice(0, 16).replace('T', ' ')}` : ''}`
                       }
                     >
                       {h.isNavPending ? (
                         <>
                           <div className="font-medium text-slate-400">--</div>
-                          <div className="text-[11px] text-amber-600">待出 {expectedNavShort} 净值</div>
+                          <div className="text-[11px] text-amber-600">
+                            待出 {(h.expectedNavDate || navWindow.expectedNavDate).slice(5) || expectedNavShort} 净值
+                          </div>
                         </>
                       ) : (
                         <>

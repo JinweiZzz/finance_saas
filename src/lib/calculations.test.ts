@@ -1134,6 +1134,79 @@ describe('Platform-level investment summary for 全部平台 view', () => {
     expect(onSat.find((h) => h.symbol === '110011')!.isNavPending).toBe(true);
   });
 
+  it('applies T+1 NAV window for US/Global QDII funds (pairs Thu QDII with Fri domestic)', () => {
+    const qdiiHoldings: Holding[] = [
+      {
+        id: 'qdii-nasdaq',
+        owner: 'me',
+        platform: 'alipay',
+        symbol: '019118',
+        name: '景顺长城纳斯达克科技ETF联接(QDII)E人民币',
+        market: 'CN_FUND',
+        underlying_class: 'US_EQUITY',
+        currency: 'CNY',
+        shares: 1000,
+        avg_cost: 2.0,
+        tags: [],
+        is_active: true,
+      },
+      {
+        id: 'cn-bond',
+        owner: 'me',
+        platform: 'alipay',
+        symbol: '004103',
+        name: '中信保诚稳悦债券C',
+        market: 'CN_FUND',
+        underlying_class: 'BOND_FIXED',
+        currency: 'CNY',
+        shares: 1000,
+        avg_cost: 1.18,
+        tags: [],
+        is_active: true,
+      },
+    ];
+    const quotes: MarketQuote[] = [
+      {
+        symbol: '019118',
+        market: 'CN_FUND',
+        price: 2.4704,
+        prev_close: 2.3503,
+        change_pct: 5.11,
+        currency: 'CNY',
+        is_estimated: false,
+        source: 'eastmoney_fundmob@2026-12-17',
+      },
+      {
+        symbol: '004103',
+        market: 'CN_FUND',
+        price: 1.198,
+        prev_close: 1.204,
+        change_pct: -0.5,
+        currency: 'CNY',
+        is_estimated: false,
+        source: 'eastmoney_fundmob@2026-12-18',
+      },
+    ];
+    const fx: FxRate[] = [{ pair: 'CNY_CNY', rate: 1 }];
+
+    // Saturday 2026-12-19: domestic expects Fri 12-18, QDII expects Thu 12-17 => neither pending!
+    const onSat = enrichHoldings(qdiiHoldings, quotes, fx, 'all', new Date('2026-12-19T14:00:00+08:00'));
+    const qdiiSat = onSat.find((h) => h.symbol === '019118')!;
+    const cnSat = onSat.find((h) => h.symbol === '004103')!;
+    expect(qdiiSat.expectedNavDate).toBe('2026-12-17');
+    expect(qdiiSat.isNavPending).toBe(false);
+    expect(qdiiSat.dailyPnlCny).toBeCloseTo(120.1, 1);
+    expect(cnSat.expectedNavDate).toBe('2026-12-18');
+    expect(cnSat.isNavPending).toBe(false);
+
+    // Monday 2026-12-21 >= 18:00: QDII expects Fri 12-18, so 12-17 becomes pending with expectedNavDate=2026-12-18
+    const onMonEve = enrichHoldings(qdiiHoldings, quotes, fx, 'all', new Date('2026-12-21T19:00:00+08:00'));
+    const qdiiMon = onMonEve.find((h) => h.symbol === '019118')!;
+    expect(qdiiMon.expectedNavDate).toBe('2026-12-18');
+    expect(qdiiMon.isNavPending).toBe(true);
+    expect(qdiiMon.dailyPnlCny).toBe(0);
+  });
+
   it('tracks individual housing provident funds in total assets while excluding them from investment return denominators', () => {
     const hList: Holding[] = [
       {

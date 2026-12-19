@@ -398,6 +398,31 @@ export function stripQuoteSourceDate(source?: string | null): string {
   return String(source || '').trim().replace(/@\d{4}-\d{2}-\d{2}$/, '');
 }
 
+/**
+ * US/Global QDII off-exchange CN_FUNDs settle T+1 business day because US markets
+ * close at T+1 04:00-05:00 BJT and Chinese custodians publish T-day NAV on T+1.
+ * Pairing QDII T-1 NAV with domestic T-0 NAV also aligns with the "US T-1 + CN T-0" daily rule.
+ */
+export function isQdiiLagFund(
+  holding: Pick<Holding, 'market' | 'underlying_class' | 'name'>
+): boolean {
+  if (holding.market !== 'CN_FUND') return false;
+  if (holding.underlying_class === 'US_EQUITY' || holding.underlying_class === 'GLOBAL_EQUITY') {
+    return true;
+  }
+  if (holding.underlying_class === 'HK_EQUITY') return false;
+  return /(qdii|纳斯达克|纳指|标普|美股|全球)/i.test(holding.name || '');
+}
+
+export function shiftToPreviousWeekdayYmd(ymd: string): string {
+  const match = ymd.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return ymd;
+  const ms = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  const day = new Date(ms).getUTCDay();
+  const offsetDays = day === 1 ? 3 : day === 0 ? 2 : 1;
+  return formatUtcDateYmd(ms - offsetDays * 86400 * 1000);
+}
+
 export function enrichHoldings(
   holdings: Holding[],
   quotes: MarketQuote[],
@@ -494,11 +519,15 @@ export function enrichHoldings(
       quoteSource = 'manual';
     }
 
+    const expectedNavDate = isQdiiLagFund(h)
+      ? shiftToPreviousWeekdayYmd(navWindow.expectedNavDate)
+      : navWindow.expectedNavDate;
+
     if (quoteNavDate) {
       if (navWindow.isEveningOfficialMode) {
-        isNavPending = isEstimated || quoteNavDate < navWindow.expectedNavDate;
+        isNavPending = isEstimated || quoteNavDate < expectedNavDate;
       } else {
-        isNavPending = !isEstimated && quoteNavDate < navWindow.expectedNavDate;
+        isNavPending = !isEstimated && quoteNavDate < expectedNavDate;
       }
     } else if (navWindow.isEveningOfficialMode && isEstimated && h.market === 'CN_FUND') {
       isNavPending = true;
@@ -526,6 +555,7 @@ export function enrichHoldings(
       isEstimated,
       quoteSource,
       quoteNavDate,
+      expectedNavDate,
       isNavPending,
       quoteUpdatedAt,
       fxRateToCny,
