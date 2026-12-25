@@ -12,7 +12,7 @@ import {
   Settings,
 } from 'lucide-react';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
-import { buildFxMap, enrichHoldings, formatMoney, isInvestmentHolding, resolveFundNavDisplayWindow, resolveQuotesForUsMode, summarizePortfolio } from './lib/calculations';
+import { buildFxMap, enrichHoldings, formatMoney, isInvestmentHolding, planCashPoolCredit, planCashPoolDeduction, resolveFundNavDisplayWindow, resolveQuotesForUsMode, summarizePortfolio, validateTradeAssetConservation } from './lib/calculations';
 import {
   addCashFlow,
   addNoteComment,
@@ -47,6 +47,7 @@ import { JournalTab } from './components/JournalTab';
 import { SettingsTab } from './components/SettingsTab';
 import { ManualUpdateModal, type ManualUpdateTab } from './components/ManualUpdateModal';
 import { RollbackModal } from './components/RollbackModal';
+import { CashAccountResolveModal, type PendingSellCashResolution } from './components/CashAccountResolveModal';
 import {
   clearUndoHistory,
   loadUndoHistory,
@@ -78,6 +79,7 @@ export default function App() {
   const [manualModalOpen, setManualModalOpen] = useState(false);
   const [manualModalTab, setManualModalTab] = useState<ManualUpdateTab>('cloud');
   const [rollbackModalOpen, setRollbackModalOpen] = useState(false);
+  const [pendingSellCash, setPendingSellCash] = useState<PendingSellCashResolution | null>(null);
   const [undoHistory, setUndoHistory] = useState<OperationUndoEntry[]>(() => loadUndoHistory());
   const [toast, setToast] = useState<{ message: string; undoEntryId?: string } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -579,6 +581,7 @@ export default function App() {
                     amountNative: deductAmt,
                     currency: h.currency,
                     fxRates: data.fxRates,
+                    quotes: effectiveQuotes,
                   });
                   for (const adj of plan.adjustments) {
                     const beforeCash = data.holdings.find((item) => item.id === adj.holding.id) || adj.holding;
@@ -650,50 +653,57 @@ export default function App() {
                 if (tx.tx_type === 'buy') {
                   const buyAmtNative = tx.shares * tx.price + (tx.fee || 0);
                   if (buyAmtNative > 0) {
-                    const plan = await deductFromCashPoolForInvestment(demoMode, {
+                    const simPlan = planCashPoolDeduction({
+                      allHoldings: data.holdings,
                       targetHolding: h,
                       amountNative: buyAmtNative,
                       currency: h.currency,
                       fxRates: data.fxRates,
+                      quotes: effectiveQuotes,
                     });
-                    for (const adj of plan.adjustments) {
-                      const beforeCash = data.holdings.find((item) => item.id === adj.holding.id) || adj.holding;
-                      if (!holdingSnaps.some((s) => s.id === beforeCash.id)) {
-                        holdingSnaps.push({
-                          id: beforeCash.id,
-                          existed: true,
-                          before: toRawHolding(beforeCash),
-                        });
+                    const adjById = new Map(simPlan.adjustments.map((a) => [a.holding.id, a.nextShares]));
+                    const simPost = data.holdings.map((item) => {
+                      if (item.id === h.id) {
+                        const nextShares = (Number(item.shares) || 0) + tx.shares;
+                        const nextCost =
+                          nextShares > 0
+                            ? ((Number(item.shares) || 0) * (Number(item.avg_cost) || 0) +
+                                tx.shares * tx.price +
+                                (tx.fee || 0)) /
+                              nextShares
+                            : Number(item.avg_cost) || 0;
+                        return { ...item, shares: nextShares, avg_cost: nextCost, is_active: nextShares > 0 };
                       }
-                    }
-                    const poolLabel =
-                      plan.poolOwner === 'joint'
-                        ? data.settings.joint_label
-                        : plan.poolOwner === 'partner'
-                          ? data.settings.partner_label
-                          : data.settings.me_label;
-                    if (plan.totalDeductedCny > 0 && plan.shortfallCny <= 0) {
-                      cashMsg = `，已从「${poolLabel}」现金池扣除 ${formatMoney(plan.totalDeductedCny, 'CNY')}`;
-                    } else if (plan.totalDeductedCny > 0 && plan.shortfallCny > 0) {
-                      cashMsg = `，已从「${poolLabel}」现金池扣除 ${formatMoney(plan.totalDeductedCny, 'CNY')}（余额不足，尚缺 ${formatMoney(plan.shortfallCny, 'CNY')}）`;
-                    } else {
-                      cashMsg = `（「${poolLabel}」现金池暂无可扣余额）`;
-                    }
-                  }
-                } else if (tx.tx_type === 'sell') {
-                  const proceedsNative = Math.max(0, tx.shares * tx.price - (tx.fee || 0));
-                  if (proceedsNative > 0) {
-                    const creditPlan = await creditToCashPoolForInvestment(demoMode, {
-                      targetHolding: h,
-                      amountNative: proceedsNative,
-                      currency: h.currency,
-                      fxRates: data.fxRates,
+                      const adjShares = adjById.get(item.id);
+                      if (adjShares !== undefined) {
+                        return { ...item, shares: adjShares, is_active: adjShares > 0 };
+                      }
+                      return item;
                     });
-                    if (creditPlan) {
-                      if (creditPlan.existingHolding) {
-                        const beforeCash =
-                          data.holdings.find((item) => item.id === creditPlan.existingHolding!.id) ||
-                          creditPlan.existingHolding;
+                    const conservation = validateTradeAssetConservation({
+                      txType: 'buy',
+                      targetHolding: rawBefore,
+                      tradeShares: tx.shares,
+                      tradePrice: tx.price,
+                      tradeFee: tx.fee || 0,
+                      preHoldings: data.holdings,
+                      postHoldings: simPost,
+                      quotes: effectiveQuotes,
+                      fxRates: data.fxRates,
+                      cashShortfallCny: simPlan.shortfallCny,
+                    });
+                    if (!conservation.ok) {
+                      cashMsg = `（⚠️ ${conservation.reason}）`;
+                    } else {
+                      const plan = await deductFromCashPoolForInvestment(demoMode, {
+                        targetHolding: h,
+                        amountNative: buyAmtNative,
+                        currency: h.currency,
+                        fxRates: data.fxRates,
+                        quotes: effectiveQuotes,
+                      });
+                      for (const adj of plan.adjustments) {
+                        const beforeCash = data.holdings.find((item) => item.id === adj.holding.id) || adj.holding;
                         if (!holdingSnaps.some((s) => s.id === beforeCash.id)) {
                           holdingSnaps.push({
                             id: beforeCash.id,
@@ -701,16 +711,99 @@ export default function App() {
                             before: toRawHolding(beforeCash),
                           });
                         }
-                      } else if (creditPlan.createdHoldingId) {
-                        holdingSnaps.push({ id: creditPlan.createdHoldingId, existed: false });
                       }
                       const poolLabel =
-                        creditPlan.poolOwner === 'joint'
+                        plan.poolOwner === 'joint'
                           ? data.settings.joint_label
-                          : creditPlan.poolOwner === 'partner'
+                          : plan.poolOwner === 'partner'
                             ? data.settings.partner_label
                             : data.settings.me_label;
-                      cashMsg = `，回款 ${formatMoney(creditPlan.creditNative, creditPlan.currency)} 已入账「${poolLabel}」现金池`;
+                      if (plan.totalDeductedCny > 0 && plan.shortfallCny <= 0) {
+                        cashMsg = `，已从「${poolLabel}」现金池扣除 ${formatMoney(plan.totalDeductedCny, 'CNY')}`;
+                      } else if (plan.totalDeductedCny > 0 && plan.shortfallCny > 0) {
+                        cashMsg = `，已从「${poolLabel}」现金池扣除 ${formatMoney(plan.totalDeductedCny, 'CNY')}（余额不足，尚缺 ${formatMoney(plan.shortfallCny, 'CNY')}）`;
+                      } else {
+                        cashMsg = `（「${poolLabel}」现金池暂无可扣余额）`;
+                      }
+                    }
+                  }
+                } else if (tx.tx_type === 'sell') {
+                  const proceedsNative = Math.max(0, tx.shares * tx.price - (tx.fee || 0));
+                  if (proceedsNative > 0) {
+                    const simCredit = planCashPoolCredit({
+                      allHoldings: data.holdings,
+                      targetHolding: h,
+                      amountNative: proceedsNative,
+                      currency: h.currency,
+                      fxRates: data.fxRates,
+                      quotes: effectiveQuotes,
+                    });
+                    if (simCredit && simCredit.status === 'missing_cash_account') {
+                      setPendingSellCash({
+                        targetHolding: toRawHolding(rawBefore),
+                        proceedsNative,
+                        currency: h.currency,
+                        poolOwner: simCredit.poolOwner,
+                        platform: simCredit.platform,
+                        suggestedAccountName: simCredit.suggestedAccountName,
+                        txDate: tx.tx_date,
+                        txLabel: `卖出 ${h.name} (${h.symbol}) ${Number(tx.shares).toFixed(2)} 份`,
+                      });
+                      cashMsg = `（该平台暂无同币种纯现金账户，请在弹窗中新建或指定入账账户）`;
+                    } else if (simCredit && simCredit.existingHolding) {
+                      const simPost = data.holdings.map((item) => {
+                        if (item.id === h.id) {
+                          const nextShares = Math.max(0, (Number(item.shares) || 0) - tx.shares);
+                          return { ...item, shares: nextShares, is_active: nextShares > 0 };
+                        }
+                        if (item.id === simCredit.existingHolding!.id) {
+                          return { ...item, shares: simCredit.nextShares, is_active: simCredit.nextShares > 0 };
+                        }
+                        return item;
+                      });
+                      const conservation = validateTradeAssetConservation({
+                        txType: 'sell',
+                        targetHolding: rawBefore,
+                        tradeShares: tx.shares,
+                        tradePrice: tx.price,
+                        tradeFee: tx.fee || 0,
+                        preHoldings: data.holdings,
+                        postHoldings: simPost,
+                        quotes: effectiveQuotes,
+                        fxRates: data.fxRates,
+                      });
+                      if (!conservation.ok) {
+                        cashMsg = `（⚠️ ${conservation.reason}）`;
+                      } else {
+                        const creditPlan = await creditToCashPoolForInvestment(demoMode, {
+                          targetHolding: h,
+                          amountNative: proceedsNative,
+                          currency: h.currency,
+                          fxRates: data.fxRates,
+                          quotes: effectiveQuotes,
+                        });
+                        if (creditPlan && creditPlan.applied) {
+                          if (creditPlan.existingHolding) {
+                            const beforeCash =
+                              data.holdings.find((item) => item.id === creditPlan.existingHolding!.id) ||
+                              creditPlan.existingHolding;
+                            if (!holdingSnaps.some((s) => s.id === beforeCash.id)) {
+                              holdingSnaps.push({
+                                id: beforeCash.id,
+                                existed: true,
+                                before: toRawHolding(beforeCash),
+                              });
+                            }
+                          }
+                          const poolLabel =
+                            creditPlan.poolOwner === 'joint'
+                              ? data.settings.joint_label
+                              : creditPlan.poolOwner === 'partner'
+                                ? data.settings.partner_label
+                                : data.settings.me_label;
+                          cashMsg = `，回款 ${formatMoney(creditPlan.creditNative, creditPlan.currency)} 已入账「${poolLabel}」同平台现金账户`;
+                        }
+                      }
                     }
                   }
                 }
@@ -929,6 +1022,7 @@ export default function App() {
           await rollbackTransactionRecord(demoMode, {
             ...params,
             fxRates: data.fxRates,
+            quotes: effectiveQuotes,
           });
           await reload();
           showToast(
@@ -938,6 +1032,81 @@ export default function App() {
                 : ''
             }`
           );
+        }}
+      />
+
+      <CashAccountResolveModal
+        pending={pendingSellCash}
+        holdings={data.holdings}
+        quotes={effectiveQuotes}
+        settings={data.settings}
+        onCreatePlatformCash={async (pending) => {
+          const res = await creditToCashPoolForInvestment(demoMode, {
+            targetHolding: pending.targetHolding,
+            amountNative: pending.proceedsNative,
+            currency: pending.currency,
+            fxRates: data.fxRates,
+            quotes: effectiveQuotes,
+            createIfMissing: true,
+            note: `${pending.txDate} ${pending.txLabel} 回款入账`,
+          });
+          if (res?.createdHoldingId) {
+            const { entry, history } = pushUndoEntry({
+              kind: 'holding_save',
+              label: `新建现金账户 ${pending.suggestedAccountName} (+${pending.proceedsNative} ${pending.currency})`,
+              holdings: [{ id: res.createdHoldingId, existed: false }],
+              createdTransactionIds: [],
+              createdCashFlowIds: [],
+              deletedCashFlows: [],
+            });
+            setUndoHistory(history);
+            setPendingSellCash(null);
+            await reload();
+            showToast(
+              `已新建「${pending.suggestedAccountName}」并入账 ${formatMoney(pending.proceedsNative, pending.currency)}`,
+              entry.id
+            );
+            return;
+          }
+          setPendingSellCash(null);
+          await reload();
+        }}
+        onSelectExistingCash={async (pending, cashHoldingId) => {
+          const beforeCash = data.holdings.find((item) => item.id === cashHoldingId);
+          const res = await creditToCashPoolForInvestment(demoMode, {
+            targetHolding: pending.targetHolding,
+            amountNative: pending.proceedsNative,
+            currency: pending.currency,
+            fxRates: data.fxRates,
+            quotes: effectiveQuotes,
+            preferredCashHoldingId: cashHoldingId,
+          });
+          if (!res || !res.applied) {
+            throw new Error('所选账户不是同币种 1:1 纯现金账户，已被拦截');
+          }
+          let undoId: string | undefined;
+          if (beforeCash) {
+            const { entry, history } = pushUndoEntry({
+              kind: 'holding_save',
+              label: `卖出回款入账 ${beforeCash.name} (+${pending.proceedsNative} ${pending.currency})`,
+              holdings: [{ id: beforeCash.id, existed: true, before: toRawHolding(beforeCash) }],
+              createdTransactionIds: [],
+              createdCashFlowIds: [],
+              deletedCashFlows: [],
+            });
+            setUndoHistory(history);
+            undoId = entry.id;
+          }
+          setPendingSellCash(null);
+          await reload();
+          showToast(
+            `已将 ${formatMoney(pending.proceedsNative, pending.currency)} 入账至「${beforeCash?.name || '现金账户'}」`,
+            undoId
+          );
+        }}
+        onSkip={() => {
+          setPendingSellCash(null);
+          showToast('已跳过本次回款自动入账（卖出流水已保留）');
         }}
       />
 

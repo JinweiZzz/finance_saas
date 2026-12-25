@@ -5,6 +5,7 @@ import {
   computeLiveUnitNav,
   computeRealizedPnlCny,
   enrichHoldings,
+  isPureCashBalanceHolding,
   planCashPoolCredit,
   planCashPoolDeduction,
   resolveInvestmentCashPoolOwner,
@@ -336,20 +337,26 @@ export async function deductFromCashPoolForInvestment(
     amountNative: number;
     currency?: CurrencyCode;
     fxRates: FxRate[];
+    quotes?: MarketQuote[];
   }
 ): Promise<CashPoolDeductionPlan> {
   const poolOwner = resolveInvestmentCashPoolOwner(params.targetHolding);
 
   if (demoMode || !supabase) {
     const state = loadDemoState();
+    const quotes = params.quotes ?? state.quotes;
     const plan = planCashPoolDeduction({
       allHoldings: state.holdings,
       targetHolding: params.targetHolding,
       amountNative: params.amountNative,
       currency: params.currency,
       fxRates: params.fxRates,
+      quotes,
     });
     for (const adj of plan.adjustments) {
+      if (!isPureCashBalanceHolding(adj.holding, quotes)) {
+        throw new Error(`拦截异常扣款：目标「${adj.holding.name}」并非 1:1 纯现金账户`);
+      }
       const idx = state.holdings.findIndex((h) => h.id === adj.holding.id);
       if (idx >= 0) {
         state.holdings[idx] = {
@@ -379,9 +386,13 @@ export async function deductFromCashPoolForInvestment(
     amountNative: params.amountNative,
     currency: params.currency,
     fxRates: params.fxRates,
+    quotes: params.quotes,
   });
 
   for (const adj of plan.adjustments) {
+    if (!isPureCashBalanceHolding(adj.holding, params.quotes)) {
+      throw new Error(`拦截异常扣款：目标「${adj.holding.name}」并非 1:1 纯现金账户`);
+    }
     const { error: updErr } = await supabase
       .from('holdings')
       .update({
@@ -404,21 +415,34 @@ export async function creditToCashPoolForInvestment(
     amountNative: number;
     currency?: CurrencyCode;
     fxRates: FxRate[];
+    quotes?: MarketQuote[];
+    preferredCashHoldingId?: string;
+    createIfMissing?: boolean;
+    note?: string;
   }
-): Promise<(CashPoolCreditPlan & { createdHoldingId?: string }) | null> {
+): Promise<(CashPoolCreditPlan & { createdHoldingId?: string; applied: boolean }) | null> {
   const poolOwner = resolveInvestmentCashPoolOwner(params.targetHolding);
 
   if (demoMode || !supabase) {
     const state = loadDemoState();
+    const quotes = params.quotes ?? state.quotes;
     const plan = planCashPoolCredit({
       allHoldings: state.holdings,
       targetHolding: params.targetHolding,
       amountNative: params.amountNative,
       currency: params.currency,
       fxRates: params.fxRates,
+      quotes,
+      preferredCashHoldingId: params.preferredCashHoldingId,
     });
     if (!plan) return null;
+    if (plan.status === 'missing_cash_account' && !params.createIfMissing) {
+      return { ...plan, applied: false };
+    }
     if (plan.existingHolding) {
+      if (!isPureCashBalanceHolding(plan.existingHolding, quotes)) {
+        throw new Error(`拦截异常入账：目标「${plan.existingHolding.name}」不是 1:1 纯现金账户，禁止把现金直接累加为基金份额`);
+      }
       const idx = state.holdings.findIndex((h) => h.id === plan.existingHolding!.id);
       if (idx >= 0) {
         state.holdings[idx] = {
@@ -428,50 +452,70 @@ export async function creditToCashPoolForInvestment(
           updated_at: new Date().toISOString(),
         };
       }
-    } else {
-      const sym = `CASH_${plan.currency}`;
-      const newCashId = `demo-cash-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      state.holdings.unshift({
-        id: newCashId,
-        owner: plan.poolOwner,
-        platform: plan.platform,
-        symbol: sym,
-        name: `现金 (${plan.currency})`,
-        market: 'CASH',
-        underlying_class: 'CASH',
-        currency: plan.currency,
-        shares: plan.nextShares,
-        avg_cost: 1,
-        manual_price: 1,
-        quote_symbol: sym,
-        tags: ['现金储备'],
-        notes: '卖出回款自动入账',
-        is_active: true,
-        updated_at: new Date().toISOString(),
-      });
       saveDemoState(state);
-      return { ...plan, createdHoldingId: newCashId };
+      return { ...plan, applied: true };
     }
+    const sym = `CASH_${plan.currency}`;
+    const newCashId = `demo-cash-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    state.holdings.unshift({
+      id: newCashId,
+      owner: plan.poolOwner,
+      platform: plan.platform,
+      symbol: sym,
+      name: plan.suggestedAccountName,
+      market: 'CASH',
+      underlying_class: 'CASH',
+      currency: plan.currency,
+      shares: plan.nextShares,
+      avg_cost: 1,
+      manual_price: 1,
+      quote_symbol: sym,
+      tags: ['现金储备'],
+      notes: params.note || '卖出回款自动入账',
+      is_active: true,
+      updated_at: new Date().toISOString(),
+    });
     saveDemoState(state);
-    return plan;
+    return { ...plan, createdHoldingId: newCashId, applied: true };
   }
 
-  const { data: ownerRows, error: fetchErr } = await supabase
-    .from('holdings')
-    .select('*')
-    .eq('owner', poolOwner);
-  if (fetchErr) throw new Error(fetchErr.message);
+  let candidateRows: Holding[] = [];
+  if (params.preferredCashHoldingId) {
+    const { data: pickedRows, error: pickErr } = await supabase
+      .from('holdings')
+      .select('*')
+      .eq('id', params.preferredCashHoldingId);
+    if (pickErr) throw new Error(pickErr.message);
+    candidateRows = (pickedRows as Holding[]) || [];
+  } else {
+    const { data: ownerRows, error: fetchErr } = await supabase
+      .from('holdings')
+      .select('*')
+      .eq('owner', poolOwner)
+      .eq('platform', params.targetHolding.platform);
+    if (fetchErr) throw new Error(fetchErr.message);
+    candidateRows = (ownerRows as Holding[]) || [];
+  }
 
   const plan = planCashPoolCredit({
-    allHoldings: (ownerRows as Holding[]) || [],
+    allHoldings: candidateRows,
     targetHolding: params.targetHolding,
     amountNative: params.amountNative,
     currency: params.currency,
     fxRates: params.fxRates,
+    quotes: params.quotes,
+    preferredCashHoldingId: params.preferredCashHoldingId,
   });
   if (!plan) return null;
 
+  if (plan.status === 'missing_cash_account' && !params.createIfMissing) {
+    return { ...plan, applied: false };
+  }
+
   if (plan.existingHolding) {
+    if (!isPureCashBalanceHolding(plan.existingHolding, params.quotes)) {
+      throw new Error(`拦截异常入账：目标「${plan.existingHolding.name}」不是 1:1 纯现金账户，禁止把现金直接累加为基金份额`);
+    }
     const { error: updErr } = await supabase
       .from('holdings')
       .update({
@@ -480,32 +524,32 @@ export async function creditToCashPoolForInvestment(
       })
       .eq('id', plan.existingHolding.id);
     if (updErr) throw new Error(updErr.message);
-  } else {
-    const sym = `CASH_${plan.currency}`;
-    const { data: createdCash, error: insErr } = await supabase
-      .from('holdings')
-      .insert({
-        owner: plan.poolOwner,
-        platform: plan.platform,
-        symbol: sym,
-        name: `现金 (${plan.currency})`,
-        market: 'CASH',
-        underlying_class: 'CASH',
-        currency: plan.currency,
-        shares: plan.nextShares,
-        avg_cost: 1,
-        manual_price: 1,
-        quote_symbol: sym,
-        tags: ['现金储备'],
-        notes: '卖出回款自动入账',
-        is_active: true,
-      })
-      .select()
-      .single();
-    if (insErr) throw new Error(insErr.message);
-    return { ...plan, createdHoldingId: (createdCash as Holding | null)?.id };
+    return { ...plan, applied: true };
   }
-  return plan;
+
+  const sym = `CASH_${plan.currency}`;
+  const { data: createdCash, error: insErr } = await supabase
+    .from('holdings')
+    .insert({
+      owner: plan.poolOwner,
+      platform: plan.platform,
+      symbol: sym,
+      name: plan.suggestedAccountName,
+      market: 'CASH',
+      underlying_class: 'CASH',
+      currency: plan.currency,
+      shares: plan.nextShares,
+      avg_cost: 1,
+      manual_price: 1,
+      quote_symbol: sym,
+      tags: ['现金储备'],
+      notes: params.note || '卖出回款自动入账',
+      is_active: true,
+    })
+    .select()
+    .single();
+  if (insErr) throw new Error(insErr.message);
+  return { ...plan, createdHoldingId: (createdCash as Holding | null)?.id, applied: true };
 }
 
 export async function recordClosedHolding(
@@ -1054,6 +1098,7 @@ export async function rollbackTransactionRecord(
     cashPoolDirection?: 'none' | 'refund_to_cash' | 'deduct_from_cash';
     cashPoolAmountNative?: number;
     fxRates: FxRate[];
+    quotes?: MarketQuote[];
   }
 ): Promise<{ cashPoolResult?: CashPoolCreditPlan | CashPoolDeductionPlan | null }> {
   const { tx, holding } = params;
@@ -1107,6 +1152,9 @@ export async function rollbackTransactionRecord(
         amountNative: params.cashPoolAmountNative,
         currency: tx.currency,
         fxRates: params.fxRates,
+        quotes: params.quotes,
+        createIfMissing: true,
+        note: '买入回退现金退回',
       });
     } else if (params.cashPoolDirection === 'deduct_from_cash') {
       cashPoolResult = await deductFromCashPoolForInvestment(demoMode, {
@@ -1114,6 +1162,7 @@ export async function rollbackTransactionRecord(
         amountNative: params.cashPoolAmountNative,
         currency: tx.currency,
         fxRates: params.fxRates,
+        quotes: params.quotes,
       });
     }
   }

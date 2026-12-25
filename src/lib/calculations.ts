@@ -105,6 +105,59 @@ export interface CashPoolDeductionPlan {
   adjustments: CashPoolAdjustmentItem[];
 }
 
+/**
+ * Strictly distinguishes 1:1 cash balance buckets (e.g. CASH_CNY / CASH_USD / CASH_HKD)
+ * from NAV-priced money market funds (e.g. U50001 汇丰环球货币基金 @ HK$11.64/share)
+ * and fixed-term deposits (e.g. HKD_TD 定期存款).
+ * Only pure 1:1 cash balances may ever participate in automatic trade cash-pool sync.
+ */
+export function isPureCashBalanceHolding(
+  holding: Pick<
+    Holding,
+    'market' | 'underlying_class' | 'symbol' | 'name' | 'avg_cost' | 'manual_price' | 'tags'
+  >,
+  quotes?: MarketQuote[]
+): boolean {
+  if (isReceivableHolding(holding) || isProvidentFundHolding(holding)) return false;
+  if (holding.market !== 'CASH') return false;
+
+  const avgCost = Number(holding.avg_cost);
+  if (Number.isFinite(avgCost) && avgCost > 0 && Math.abs(avgCost - 1) > 1e-4) {
+    return false;
+  }
+
+  const manualPrice = holding.manual_price != null ? Number(holding.manual_price) : null;
+  if (
+    manualPrice !== null &&
+    Number.isFinite(manualPrice) &&
+    manualPrice > 0 &&
+    Math.abs(manualPrice - 1) > 1e-4
+  ) {
+    return false;
+  }
+
+  const symUpper = (holding.symbol || '').trim().toUpperCase();
+  if (quotes && quotes.length > 0) {
+    const matchedQuote = quotes.find((q) => q.symbol.trim().toUpperCase() === symUpper);
+    if (matchedQuote) {
+      const qp = Number(matchedQuote.price);
+      if (Number.isFinite(qp) && qp > 0 && Math.abs(qp - 1) > 1e-3) {
+        return false;
+      }
+    }
+  }
+
+  const nameStr = holding.name || '';
+  if (/(货币基金|环球货币|基金|定期存款|定存|理财|mmf|fund)/i.test(nameStr)) {
+    return false;
+  }
+
+  if (symUpper === 'CASH' || symUpper.startsWith('CASH_')) {
+    return true;
+  }
+  return /(现金|余额|可用资金|活期)/i.test(nameStr);
+}
+
 export function planCashPoolDeduction(params: {
   allHoldings: Holding[];
   targetHolding: Pick<
@@ -114,6 +167,7 @@ export function planCashPoolDeduction(params: {
   amountNative: number;
   currency?: CurrencyCode;
   fxRates: FxRate[];
+  quotes?: MarketQuote[];
 }): CashPoolDeductionPlan {
   const poolOwner = resolveInvestmentCashPoolOwner(params.targetHolding);
   const requestedCurrency = (params.currency || params.targetHolding.currency || 'CNY') as CurrencyCode;
@@ -134,13 +188,14 @@ export function planCashPoolDeduction(params: {
     };
   }
 
+  // Strictly isolate broker/bank accounts: only allow same-platform cash OR personal general cash ('other'),
+  // and strictly exclude NAV-priced money market funds / term deposits.
   const candidates = params.allHoldings.filter(
     (h) =>
       h.is_active &&
       h.owner === poolOwner &&
-      (h.market === 'CASH' || h.underlying_class === 'CASH') &&
-      !isReceivableHolding(h) &&
-      !isProvidentFundHolding(h) &&
+      (h.platform === params.targetHolding.platform || h.platform === 'other') &&
+      isPureCashBalanceHolding(h, params.quotes) &&
       Number(h.shares) > 0
   );
 
@@ -149,10 +204,9 @@ export function planCashPoolDeduction(params: {
     const samePlatform = h.platform === params.targetHolding.platform;
     if (sameCurrency && samePlatform) return 0;
     if (sameCurrency && h.platform === 'other') return 1;
-    if (sameCurrency) return 2;
+    if (h.currency === 'CNY' && samePlatform) return 2;
     if (h.currency === 'CNY' && h.platform === 'other') return 3;
-    if (h.currency === 'CNY') return 4;
-    return 5;
+    return 4;
   };
 
   const sorted = [...candidates].sort((a, b) => {
@@ -205,6 +259,7 @@ export function planCashPoolDeduction(params: {
 }
 
 export interface CashPoolCreditPlan {
+  status: 'matched' | 'missing_cash_account';
   poolOwner: OwnerKey;
   currency: CurrencyCode;
   platform: PlatformKey;
@@ -212,8 +267,17 @@ export interface CashPoolCreditPlan {
   creditCny: number;
   existingHolding?: Holding;
   nextShares: number;
+  suggestedAccountName: string;
 }
 
+/**
+ * Plans sell-proceeds cash crediting with STRICT account isolation:
+ * - Must match the exact same owner (`poolOwner`), exact same platform (`targetHolding.platform`),
+ *   and exact same currency (`currency`).
+ * - Must be a pure 1:1 cash balance (`isPureCashBalanceHolding`); NAV-priced funds are NEVER eligible.
+ * - Cross-platform automatic crediting is strictly forbidden. When no matching cash account exists,
+ *   returns `status: 'missing_cash_account'` so the UI prompts the user to create one or manually choose.
+ */
 export function planCashPoolCredit(params: {
   allHoldings: Holding[];
   targetHolding: Pick<
@@ -223,6 +287,8 @@ export function planCashPoolCredit(params: {
   amountNative: number;
   currency?: CurrencyCode;
   fxRates: FxRate[];
+  quotes?: MarketQuote[];
+  preferredCashHoldingId?: string;
 }): CashPoolCreditPlan | null {
   if (!isInvestmentHolding(params.targetHolding)) return null;
   const safeAmt = Number.isFinite(params.amountNative) && params.amountNative > 0 ? params.amountNative : 0;
@@ -231,42 +297,157 @@ export function planCashPoolCredit(params: {
   const poolOwner = resolveInvestmentCashPoolOwner(params.targetHolding);
   const currency = (params.currency || params.targetHolding.currency || 'CNY') as CurrencyCode;
   const fxMap = buildFxMap(params.fxRates);
-  const creditCny = Number((safeAmt * getFxToCny(currency, fxMap)).toFixed(2));
+  const creditNative = Number(safeAmt.toFixed(2));
+  const creditCny = Number((creditNative * getFxToCny(currency, fxMap)).toFixed(2));
+  const targetPlatform: PlatformKey = params.targetHolding.platform;
+  const platformShort = PLATFORM_META[targetPlatform]?.short || targetPlatform;
+  const suggestedAccountName =
+    targetPlatform === 'other' ? `现金 (${currency})` : `${platformShort}现金 (${currency})`;
 
-  const candidates = params.allHoldings.filter(
+  if (params.preferredCashHoldingId) {
+    const manualPick = params.allHoldings.find((h) => h.id === params.preferredCashHoldingId);
+    if (manualPick && manualPick.currency === currency && isPureCashBalanceHolding(manualPick, params.quotes)) {
+      const prevShares = Math.max(0, Number(manualPick.shares) || 0);
+      return {
+        status: 'matched',
+        poolOwner: manualPick.owner,
+        currency,
+        platform: manualPick.platform,
+        creditNative,
+        creditCny,
+        existingHolding: manualPick,
+        nextShares: Number((prevShares + creditNative).toFixed(2)),
+        suggestedAccountName,
+      };
+    }
+    return null;
+  }
+
+  const strictCandidates = params.allHoldings.filter(
     (h) =>
       h.owner === poolOwner &&
-      (h.market === 'CASH' || h.underlying_class === 'CASH') &&
-      !isReceivableHolding(h) &&
-      !isProvidentFundHolding(h) &&
-      h.currency === currency
+      h.platform === targetPlatform &&
+      h.currency === currency &&
+      isPureCashBalanceHolding(h, params.quotes)
   );
 
-  const sorted = [...candidates].sort((a, b) => {
+  const sorted = [...strictCandidates].sort((a, b) => {
     const score = (h: Holding) =>
-      (h.platform === params.targetHolding.platform ? 0 : h.platform === 'other' ? 1 : 2) +
-      (h.is_active ? 0 : 10);
+      (h.is_active ? 0 : 10) + (h.symbol.trim().toUpperCase() === `CASH_${currency}` ? 0 : 1);
     return score(a) - score(b);
   });
 
   const existing = sorted[0];
-  const prevShares = existing ? Math.max(0, Number(existing.shares) || 0) : 0;
-  const creditNative = Number(safeAmt.toFixed(2));
-  const nextShares = Number((prevShares + creditNative).toFixed(2));
-  const platform: PlatformKey = existing
-    ? existing.platform
-    : isUsInvestmentHolding(params.targetHolding) && currency === 'USD'
-      ? 'schwab'
-      : 'other';
+  if (!existing) {
+    return {
+      status: 'missing_cash_account',
+      poolOwner,
+      currency,
+      platform: targetPlatform,
+      creditNative,
+      creditCny,
+      existingHolding: undefined,
+      nextShares: creditNative,
+      suggestedAccountName,
+    };
+  }
 
+  const prevShares = Math.max(0, Number(existing.shares) || 0);
   return {
+    status: 'matched',
     poolOwner,
     currency,
-    platform,
+    platform: existing.platform,
     creditNative,
     creditCny,
     existingHolding: existing,
-    nextShares,
+    nextShares: Number((prevShares + creditNative).toFixed(2)),
+    suggestedAccountName,
+  };
+}
+
+export interface AssetConservationCheckResult {
+  ok: boolean;
+  preTotalCny: number;
+  postTotalCny: number;
+  actualDeltaCny: number;
+  expectedDeltaCny: number;
+  discrepancyCny: number;
+  toleranceCny: number;
+  reason?: string;
+}
+
+/**
+ * Verifies asset conservation before committing a trade + cash-pool sync:
+ * ensures the net total-asset delta matches execution price vs mark price minus fees,
+ * automatically catching unit-price amplification (e.g. crediting cash into a NAV > 1 fund)
+ * or cross-currency/duplicate-accounting glitches.
+ */
+export function validateTradeAssetConservation(params: {
+  txType: 'buy' | 'sell';
+  targetHolding: Holding;
+  tradeShares: number;
+  tradePrice: number;
+  tradeFee: number;
+  preHoldings: Holding[];
+  postHoldings: Holding[];
+  quotes: MarketQuote[];
+  fxRates: FxRate[];
+  cashShortfallCny?: number;
+}): AssetConservationCheckResult {
+  const preEnriched = enrichHoldings(params.preHoldings, params.quotes, params.fxRates, 'all');
+  const postEnriched = enrichHoldings(params.postHoldings, params.quotes, params.fxRates, 'all');
+
+  const preTotalCny = preEnriched.reduce((sum, h) => sum + h.marketValueCny, 0);
+  const postTotalCny = postEnriched.reduce((sum, h) => sum + h.marketValueCny, 0);
+  const actualDeltaCny = postTotalCny - preTotalCny;
+
+  const fxMap = buildFxMap(params.fxRates);
+  const txFx = getFxToCny(params.targetHolding.currency, fxMap);
+  const preTargetEnriched = preEnriched.find((h) => h.id === params.targetHolding.id);
+  const markPrice =
+    preTargetEnriched && preTargetEnriched.livePrice > 0
+      ? preTargetEnriched.livePrice
+      : Number(params.targetHolding.avg_cost) || params.tradePrice;
+
+  const preShares = Math.max(0, Number(params.targetHolding.shares) || 0);
+  const fee = Math.max(0, Number(params.tradeFee) || 0);
+  const shares = Math.max(0, Number(params.tradeShares) || 0);
+  const tradeValueCny = shares * params.tradePrice * txFx;
+
+  let expectedDeltaCny = 0;
+  if (params.txType === 'sell') {
+    const effectiveSoldShares = Math.min(preShares, shares);
+    // Holding drops by effectiveSoldShares * markPrice, cash rises by (shares * tradePrice - fee)
+    const cashAddedCny = Math.max(0, shares * params.tradePrice - fee) * txFx;
+    const holdingDroppedCny = effectiveSoldShares * markPrice * txFx;
+    expectedDeltaCny = cashAddedCny - holdingDroppedCny;
+  } else {
+    // Buy: holding increases by shares * postMarkPrice, cash drops by (tradeValue + fee - shortfall)
+    const postTargetEnriched = postEnriched.find((h) => h.id === params.targetHolding.id);
+    const postMarkPrice =
+      postTargetEnriched && postTargetEnriched.livePrice > 0 ? postTargetEnriched.livePrice : markPrice;
+    const holdingAddedCny = shares * postMarkPrice * txFx;
+    const shortfall = Math.max(0, Number(params.cashShortfallCny) || 0);
+    const cashDeductedCny = Math.max(0, (shares * params.tradePrice + fee) * txFx - shortfall);
+    expectedDeltaCny = holdingAddedCny - cashDeductedCny;
+  }
+
+  const discrepancyCny = Math.abs(actualDeltaCny - expectedDeltaCny);
+  const toleranceCny = Math.max(10, tradeValueCny * 0.02);
+  const ok = discrepancyCny <= toleranceCny;
+
+  return {
+    ok,
+    preTotalCny: Number(preTotalCny.toFixed(2)),
+    postTotalCny: Number(postTotalCny.toFixed(2)),
+    actualDeltaCny: Number(actualDeltaCny.toFixed(2)),
+    expectedDeltaCny: Number(expectedDeltaCny.toFixed(2)),
+    discrepancyCny: Number(discrepancyCny.toFixed(2)),
+    toleranceCny: Number(toleranceCny.toFixed(2)),
+    reason: ok
+      ? undefined
+      : `资产守恒校验未通过：本次交易预期总资产变动 ¥${expectedDeltaCny.toFixed(2)}，但联动后实际变动 ¥${actualDeltaCny.toFixed(2)}（异常偏差 ¥${discrepancyCny.toFixed(2)}），已自动拦截现金池变动以防资产虚增或漏算。`,
   };
 }
 

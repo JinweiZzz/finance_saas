@@ -7,6 +7,7 @@ import {
   computeLiveUnitNav,
   enrichHoldings,
   isProvidentFundHolding,
+  isPureCashBalanceHolding,
   planCashPoolCredit,
   computeTransactionRollback,
   planCashPoolDeduction,
@@ -16,6 +17,7 @@ import {
   resolvePresetStartDate,
   resolveQuotesForUsMode,
   summarizePortfolio,
+  validateTradeAssetConservation,
 } from './calculations';
 import { parseHoldingsCsv } from './parsers';
 import type { BenchmarkPoint, CashFlow, FxRate, Holding, MarketQuote, PortfolioSnapshot, Transaction } from '../types';
@@ -1452,9 +1454,243 @@ describe('Platform-level investment summary for 全部平台 view', () => {
       amountNative: 250,
       fxRates: fx,
     });
+    expect(creditPlan?.status).toBe('matched');
     expect(creditPlan?.poolOwner).toBe('joint');
     expect(creditPlan?.existingHolding?.id).toBe('cash-joint-usd');
     expect(creditPlan?.nextShares).toBe(1250);
+  });
+
+  it('strictly isolates accounts and never treats money market funds (U50001) or term deposits as pure cash', () => {
+    const fx: FxRate[] = [
+      { pair: 'USD_CNY', rate: 6.7 },
+      { pair: 'HKD_CNY', rate: 0.856 },
+    ];
+    const u50001: Holding = {
+      id: 'h-u50001',
+      owner: 'partner',
+      platform: 'hsbc_hk',
+      symbol: 'U50001',
+      name: '汇丰环球货币基金 - 港元',
+      market: 'CASH',
+      underlying_class: 'CASH',
+      currency: 'HKD',
+      shares: 213.7527,
+      avg_cost: 11.5867,
+      manual_price: 11.6385,
+      tags: ['现金储备'],
+      is_active: true,
+    };
+    const hkdTd: Holding = {
+      id: 'h-td',
+      owner: 'partner',
+      platform: 'hsbc_hk',
+      symbol: 'HKD_TD',
+      name: '港元定期存款',
+      market: 'CASH',
+      underlying_class: 'CASH',
+      currency: 'HKD',
+      shares: 5000,
+      avg_cost: 1,
+      manual_price: 1,
+      tags: ['现金储备'],
+      is_active: true,
+    };
+    const hsbcCashHkd: Holding = {
+      id: 'h-hsbc-cash-hkd',
+      owner: 'partner',
+      platform: 'hsbc_hk',
+      symbol: 'CASH_HKD',
+      name: '汇丰现金 (HKD)',
+      market: 'CASH',
+      underlying_class: 'CASH',
+      currency: 'HKD',
+      shares: 10314.51,
+      avg_cost: 1,
+      manual_price: 1,
+      tags: ['现金储备'],
+      is_active: true,
+    };
+    const gthtCashCny: Holding = {
+      id: 'h-gtht-cash-cny',
+      owner: 'partner',
+      platform: 'gtht',
+      symbol: 'CASH_CNY',
+      name: '国泰海通现金 (CNY)',
+      market: 'CASH',
+      underlying_class: 'CASH',
+      currency: 'CNY',
+      shares: 9530.14,
+      avg_cost: 1,
+      manual_price: 1,
+      tags: ['现金储备'],
+      is_active: true,
+    };
+    const minimaxHolding: Holding = {
+      id: 'h-minimax',
+      owner: 'partner',
+      platform: 'gtht',
+      symbol: 'HK0100',
+      name: 'MINIMAX-W',
+      market: 'HK_STOCK',
+      underlying_class: 'HK_EQUITY',
+      currency: 'HKD',
+      shares: 20,
+      avg_cost: 239.0,
+      manual_price: 254.4,
+      tags: [],
+      is_active: true,
+    };
+
+    const quotes: MarketQuote[] = [
+      {
+        symbol: 'U50001',
+        market: 'CASH',
+        name: '汇丰环球货币基金 - 港元',
+        price: 11.6385,
+        prev_close: 11.638,
+        change_pct: 0.004,
+        currency: 'HKD',
+        is_estimated: false,
+        source: 'manual',
+      },
+      {
+        symbol: 'HK0100',
+        market: 'HK_STOCK',
+        name: 'MINIMAX-W',
+        price: 254.4,
+        prev_close: 250.0,
+        change_pct: 1.76,
+        currency: 'HKD',
+        is_estimated: false,
+        source: 'yahoo',
+      },
+    ];
+
+    expect(isPureCashBalanceHolding(u50001, quotes)).toBe(false);
+    expect(isPureCashBalanceHolding(hkdTd, quotes)).toBe(false);
+    expect(isPureCashBalanceHolding(hsbcCashHkd, quotes)).toBe(true);
+    expect(isPureCashBalanceHolding(gthtCashCny, quotes)).toBe(true);
+
+    const allHoldings = [u50001, hkdTd, hsbcCashHkd, gthtCashCny, minimaxHolding];
+
+    const sellCredit = planCashPoolCredit({
+      allHoldings,
+      targetHolding: minimaxHolding,
+      amountNative: 5088,
+      currency: 'HKD',
+      fxRates: fx,
+      quotes,
+    });
+    expect(sellCredit?.status).toBe('missing_cash_account');
+    expect(sellCredit?.platform).toBe('gtht');
+    expect(sellCredit?.currency).toBe('HKD');
+    expect(sellCredit?.existingHolding).toBeUndefined();
+    expect(sellCredit?.suggestedAccountName).toContain('HKD');
+
+    const rejectedFund = planCashPoolCredit({
+      allHoldings,
+      targetHolding: minimaxHolding,
+      amountNative: 5088,
+      currency: 'HKD',
+      fxRates: fx,
+      quotes,
+      preferredCashHoldingId: u50001.id,
+    });
+    expect(rejectedFund).toBeNull();
+
+    const rejectedWrongCurrency = planCashPoolCredit({
+      allHoldings,
+      targetHolding: minimaxHolding,
+      amountNative: 5088,
+      currency: 'HKD',
+      fxRates: fx,
+      quotes,
+      preferredCashHoldingId: gthtCashCny.id,
+    });
+    expect(rejectedWrongCurrency).toBeNull();
+
+    const explicitCash = planCashPoolCredit({
+      allHoldings,
+      targetHolding: minimaxHolding,
+      amountNative: 5088,
+      currency: 'HKD',
+      fxRates: fx,
+      quotes,
+      preferredCashHoldingId: hsbcCashHkd.id,
+    });
+    expect(explicitCash?.status).toBe('matched');
+    expect(explicitCash?.existingHolding?.id).toBe(hsbcCashHkd.id);
+    expect(explicitCash?.nextShares).toBeCloseTo(15402.51, 2);
+
+    const gthtBuyDeduct = planCashPoolDeduction({
+      allHoldings,
+      targetHolding: minimaxHolding,
+      amountNative: 5088,
+      currency: 'HKD',
+      fxRates: fx,
+      quotes,
+    });
+    expect(gthtBuyDeduct.adjustments.every((adj) => adj.holding.platform === 'gtht')).toBe(true);
+    expect(gthtBuyDeduct.adjustments.some((adj) => adj.holding.id === u50001.id)).toBe(false);
+    expect(gthtBuyDeduct.adjustments.some((adj) => adj.holding.id === hsbcCashHkd.id)).toBe(false);
+
+    const validPostHoldings: Holding[] = [
+      u50001,
+      hkdTd,
+      hsbcCashHkd,
+      gthtCashCny,
+      { ...minimaxHolding, shares: 0, is_active: false },
+      {
+        id: 'h-gtht-cash-hkd-new',
+        owner: 'partner',
+        platform: 'gtht',
+        symbol: 'CASH_HKD',
+        name: '国泰海通现金 (HKD)',
+        market: 'CASH',
+        underlying_class: 'CASH',
+        currency: 'HKD',
+        shares: 5088,
+        avg_cost: 1,
+        manual_price: 1,
+        tags: ['现金储备'],
+        is_active: true,
+      },
+    ];
+    const okCheck = validateTradeAssetConservation({
+      txType: 'sell',
+      targetHolding: minimaxHolding,
+      tradeShares: 20,
+      tradePrice: 254.4,
+      tradeFee: 0,
+      preHoldings: allHoldings,
+      postHoldings: validPostHoldings,
+      quotes,
+      fxRates: fx,
+    });
+    expect(okCheck.ok).toBe(true);
+    expect(okCheck.discrepancyCny).toBeLessThan(1);
+
+    const corruptedPostHoldings: Holding[] = [
+      { ...u50001, shares: 5301.75 },
+      hkdTd,
+      hsbcCashHkd,
+      gthtCashCny,
+      { ...minimaxHolding, shares: 0, is_active: false },
+    ];
+    const blockedCheck = validateTradeAssetConservation({
+      txType: 'sell',
+      targetHolding: minimaxHolding,
+      tradeShares: 20,
+      tradePrice: 254.4,
+      tradeFee: 0,
+      preHoldings: allHoldings,
+      postHoldings: corruptedPostHoldings,
+      quotes,
+      fxRates: fx,
+    });
+    expect(blockedCheck.ok).toBe(false);
+    expect(blockedCheck.discrepancyCny).toBeGreaterThan(45000);
+    expect(blockedCheck.reason).toContain('资产守恒校验未通过');
   });
 });
 
