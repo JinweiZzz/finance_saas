@@ -10,6 +10,7 @@ import {
   RefreshCw,
   RotateCcw,
   Settings,
+  Zap,
 } from 'lucide-react';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import { buildFxMap, enrichHoldings, formatMoney, isInvestmentHolding, planCashPoolCredit, planCashPoolDeduction, resolveFundNavDisplayWindow, resolveQuotesForUsMode, summarizePortfolio, validateTradeAssetConservation } from './lib/calculations';
@@ -33,6 +34,7 @@ import {
   saveLocalPrefs,
   saveManualSnapshotNow,
   triggerGithubQuoteSync,
+  triggerSchwabSyncWorkflow,
   updateAppSettings,
   upsertFxRate,
   upsertHolding,
@@ -45,6 +47,7 @@ import { OverviewTab } from './components/OverviewTab';
 import { HoldingsTab } from './components/HoldingsTab';
 import { JournalTab } from './components/JournalTab';
 import { SettingsTab } from './components/SettingsTab';
+import { TradingCenterTab } from './components/TradingCenterTab';
 import { ManualUpdateModal, type ManualUpdateTab } from './components/ManualUpdateModal';
 import { RollbackModal } from './components/RollbackModal';
 import { CashAccountResolveModal, type PendingSellCashResolution } from './components/CashAccountResolveModal';
@@ -58,7 +61,7 @@ import {
   type OperationUndoEntry,
 } from './lib/undoHistory';
 
-type TabKey = 'overview' | 'holdings' | 'journal' | 'settings';
+type TabKey = 'overview' | 'holdings' | 'trading' | 'journal' | 'settings';
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
@@ -353,6 +356,7 @@ export default function App() {
   const navItems: { key: TabKey; label: string; icon: typeof LayoutDashboard }[] = [
     { key: 'overview', label: '总览看板', icon: LayoutDashboard },
     { key: 'holdings', label: '持仓管理', icon: Briefcase },
+    { key: 'trading', label: '交易中心', icon: Zap },
     { key: 'journal', label: '投资复盘', icon: BookOpen },
     { key: 'settings', label: '设置', icon: Settings },
   ];
@@ -886,6 +890,10 @@ export default function App() {
           />
         )}
 
+        {tab === 'trading' && (
+          <TradingCenterTab holdings={data.holdings} quotes={effectiveQuotes} />
+        )}
+
         {tab === 'journal' && (
           <JournalTab
             notes={data.notes}
@@ -936,6 +944,10 @@ export default function App() {
             }}
             onUpdatePrefs={handleUpdatePrefs}
             onTriggerSync={() => handleTriggerSync()}
+            onTriggerSchwabSync={async (dryRun, overridePrefs) => {
+              await triggerSchwabSyncWorkflow(overridePrefs || prefs, { dryRun });
+              showToast(dryRun ? '已触发 Schwab Dry-Run 对账任务' : '已触发 Schwab 正式同步任务');
+            }}
             onResetDemo={
               demoMode
                 ? () => {
@@ -1110,7 +1122,7 @@ export default function App() {
         }}
       />
 
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 grid grid-cols-4 px-2 py-1.5">
+      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 grid grid-cols-5 px-2 py-1.5">
         {navItems.map((item) => {
           const Icon = item.icon;
           const active = tab === item.key;

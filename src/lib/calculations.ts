@@ -1181,6 +1181,7 @@ function reconstructUnitNavSeries(
       } else {
         let netCfCny = 0;
         for (const cf of cashFlows) {
+          if (cf.is_internal_transfer) continue;
           if (!(prev.date < cf.flow_date && cf.flow_date <= cur.date)) continue;
           if (scope !== 'all' && cf.owner !== scope) continue;
           const amt = Math.abs(Number(cf.amount_cny) || 0);

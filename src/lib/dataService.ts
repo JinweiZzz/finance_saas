@@ -28,6 +28,11 @@ import {
 import type {
   AppSettings,
   BenchmarkPoint,
+  BrokerAccount,
+  BrokerAccountSnapshot,
+  BrokerConnection,
+  BrokerReconciliationItem,
+  BrokerSyncRun,
   CashFlow,
   CurrencyCode,
   FxRate,
@@ -55,6 +60,11 @@ export interface WorkspaceData {
   comments: NoteComment[];
   transactions: Transaction[];
   cashFlows: CashFlow[];
+  brokerConnections?: BrokerConnection[];
+  brokerAccounts?: BrokerAccount[];
+  brokerSnapshots?: BrokerAccountSnapshot[];
+  brokerSyncRuns?: BrokerSyncRun[];
+  brokerReconciliationItems?: BrokerReconciliationItem[];
 }
 
 export const DEFAULT_LOCAL_PREFS: LocalPreferences = {
@@ -99,6 +109,11 @@ function loadDemoState(): WorkspaceData {
         comments: parsed.comments || [...DEMO_COMMENTS],
         transactions: parsed.transactions || [...DEMO_TRANSACTIONS],
         cashFlows: parsed.cashFlows || [...DEMO_CASH_FLOWS],
+        brokerConnections: [],
+        brokerAccounts: [],
+        brokerSnapshots: [],
+        brokerSyncRuns: [],
+        brokerReconciliationItems: [],
       };
     }
   } catch {
@@ -115,6 +130,11 @@ function loadDemoState(): WorkspaceData {
     comments: [...DEMO_COMMENTS],
     transactions: [...DEMO_TRANSACTIONS],
     cashFlows: [...DEMO_CASH_FLOWS],
+    brokerConnections: [],
+    brokerAccounts: [],
+    brokerSnapshots: [],
+    brokerSyncRuns: [],
+    brokerReconciliationItems: [],
   };
   saveDemoState(initial);
   return initial;
@@ -133,11 +153,34 @@ export function resetDemoState(): WorkspaceData {
   return loadDemoState();
 }
 
+export async function fetchAllPaginatedRows<T>(
+  fetchPage: (from: number, to: number) => Promise<{ data: T[] | null; error: { message: string } | null }>,
+  pageSize = 1000,
+  maxPages = 20
+): Promise<{ data: T[]; error: { message: string } | null }> {
+  const all: T[] = [];
+  for (let page = 0; page < maxPages; page += 1) {
+    const from = page * pageSize;
+    const to = from + pageSize - 1;
+    const res = await fetchPage(from, to);
+    if (res.error) {
+      return { data: all, error: res.error };
+    }
+    const batch = res.data || [];
+    all.push(...batch);
+    if (batch.length < pageSize) {
+      break;
+    }
+  }
+  return { data: all, error: null };
+}
+
 export async function fetchWorkspaceData(demoMode: boolean): Promise<WorkspaceData> {
   if (demoMode || !supabase) {
     return loadDemoState();
   }
 
+  const sb = supabase;
   const [
     settingsRes,
     holdingsRes,
@@ -151,19 +194,38 @@ export async function fetchWorkspaceData(demoMode: boolean): Promise<WorkspaceDa
     commentsRes,
     txRes,
     cashFlowsRes,
+    brokerConnRes,
+    brokerAcctRes,
+    brokerSnapRes,
+    brokerRunRes,
+    brokerReviewRes,
   ] = await Promise.all([
-    supabase.from('app_settings').select('*').eq('id', 1).maybeSingle(),
-    supabase.from('holdings').select('*').order('updated_at', { ascending: false }),
-    supabase.from('market_quotes').select('*'),
-    supabase.from('fx_rates').select('*'),
-    supabase.from('portfolio_snapshots').select('*').order('snapshot_date', { ascending: false }).range(0, 999),
-    supabase.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: false }).range(0, 999),
-    supabase.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: false }).range(1000, 1999),
-    supabase.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: false }).range(2000, 2999),
-    supabase.from('journal_notes').select('*').order('is_pinned', { ascending: false }).order('updated_at', { ascending: false }),
-    supabase.from('note_comments').select('*').order('created_at', { ascending: true }),
-    supabase.from('transactions').select('*').order('tx_date', { ascending: false }).range(0, 999),
-    supabase.from('cash_flows').select('*').order('flow_date', { ascending: false }).range(0, 499),
+    sb.from('app_settings').select('*').eq('id', 1).maybeSingle(),
+    sb.from('holdings').select('*').order('updated_at', { ascending: false }),
+    sb.from('market_quotes').select('*'),
+    sb.from('fx_rates').select('*'),
+    fetchAllPaginatedRows<PortfolioSnapshot>(async (from, to) => {
+      const r = await sb.from('portfolio_snapshots').select('*').order('snapshot_date', { ascending: false }).range(from, to);
+      return { data: r.data as PortfolioSnapshot[] | null, error: r.error };
+    }),
+    sb.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: false }).range(0, 999),
+    sb.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: false }).range(1000, 1999),
+    sb.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: false }).range(2000, 2999),
+    sb.from('journal_notes').select('*').order('is_pinned', { ascending: false }).order('updated_at', { ascending: false }),
+    sb.from('note_comments').select('*').order('created_at', { ascending: true }),
+    fetchAllPaginatedRows<Transaction>(async (from, to) => {
+      const r = await sb.from('transactions').select('*').order('tx_date', { ascending: false }).range(from, to);
+      return { data: r.data as Transaction[] | null, error: r.error };
+    }),
+    fetchAllPaginatedRows<CashFlow>(async (from, to) => {
+      const r = await sb.from('cash_flows').select('*').order('flow_date', { ascending: false }).range(from, to);
+      return { data: r.data as CashFlow[] | null, error: r.error };
+    }),
+    sb.from('broker_connections').select('*').order('updated_at', { ascending: false }),
+    sb.from('broker_accounts').select('*').order('created_at', { ascending: true }),
+    sb.from('broker_account_snapshots').select('*').order('fetched_at', { ascending: false }).range(0, 49),
+    sb.from('broker_sync_runs').select('*').order('started_at', { ascending: false }).range(0, 29),
+    sb.from('broker_reconciliation_items').select('*').eq('resolution_status', 'pending').order('created_at', { ascending: false }).range(0, 99),
   ]);
 
   const mergedBenchmarks: BenchmarkPoint[] = [
@@ -201,6 +263,11 @@ export async function fetchWorkspaceData(demoMode: boolean): Promise<WorkspaceDa
     comments: (commentsRes.data as NoteComment[]) || [],
     transactions: (txRes.data as Transaction[]) || [],
     cashFlows: cashFlowsRes.error ? [] : ((cashFlowsRes.data as CashFlow[]) || []),
+    brokerConnections: brokerConnRes.error ? [] : ((brokerConnRes.data as BrokerConnection[]) || []),
+    brokerAccounts: brokerAcctRes.error ? [] : ((brokerAcctRes.data as BrokerAccount[]) || []),
+    brokerSnapshots: brokerSnapRes.error ? [] : ((brokerSnapRes.data as BrokerAccountSnapshot[]) || []),
+    brokerSyncRuns: brokerRunRes.error ? [] : ((brokerRunRes.data as BrokerSyncRun[]) || []),
+    brokerReconciliationItems: brokerReviewRes.error ? [] : ((brokerReviewRes.data as BrokerReconciliationItem[]) || []),
   };
 }
 
@@ -799,6 +866,32 @@ export async function triggerGithubQuoteSync(prefs: LocalPreferences): Promise<v
   if (!resp.ok) {
     const txt = await resp.text();
     throw new Error(`触发失败 (${resp.status}): ${txt.slice(0, 200)}`);
+  }
+}
+
+export async function triggerSchwabSyncWorkflow(
+  prefs: LocalPreferences,
+  options?: { dryRun?: boolean }
+): Promise<void> {
+  if (!prefs.syncRepo || !prefs.syncToken) {
+    throw new Error('请先在设置页填写私有同步仓库名称 (owner/repo) 和 GitHub PAT。');
+  }
+  const url = `https://api.github.com/repos/${prefs.syncRepo.trim()}/actions/workflows/sync-schwab.yml/dispatches`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${prefs.syncToken.trim()}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      ref: 'main',
+      inputs: { dry_run: options?.dryRun ? 'true' : 'false' },
+    }),
+  });
+  if (!resp.ok) {
+    const txt = await resp.text();
+    throw new Error(`触发 Schwab 同步失败 (${resp.status}): ${txt.slice(0, 200)}`);
   }
 }
 

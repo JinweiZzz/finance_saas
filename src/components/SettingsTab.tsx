@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { Download, RefreshCw, RotateCcw, Save, Shield, Sparkles } from 'lucide-react';
 import type { AppSettings, FxRate, LocalPreferences } from '../types';
 import type { WorkspaceData } from '../lib/dataService';
+import { BrokerSyncSection } from './BrokerSyncSection';
 
 interface SettingsTabProps {
   settings: AppSettings;
@@ -13,6 +14,7 @@ interface SettingsTabProps {
   onSaveFx: (pair: string, rate: number) => Promise<void>;
   onUpdatePrefs: (next: LocalPreferences) => void;
   onTriggerSync: () => Promise<void>;
+  onTriggerSchwabSync: (dryRun: boolean, overridePrefs?: LocalPreferences) => Promise<void>;
   onResetDemo?: () => void;
 }
 
@@ -26,6 +28,7 @@ export function SettingsTab({
   onSaveFx,
   onUpdatePrefs,
   onTriggerSync,
+  onTriggerSchwabSync,
   onResetDemo,
 }: SettingsTabProps) {
   const [meLabel, setMeLabel] = useState(settings.me_label);
@@ -283,6 +286,20 @@ export function SettingsTab({
           </button>
         </div>
       </form>
+
+      <BrokerSyncSection
+        settings={settings}
+        prefs={localPrefs}
+        connections={workspaceData.brokerConnections || []}
+        accounts={workspaceData.brokerAccounts || []}
+        snapshots={workspaceData.brokerSnapshots || []}
+        syncRuns={workspaceData.brokerSyncRuns || []}
+        reconciliationItems={workspaceData.brokerReconciliationItems || []}
+        onTriggerSchwabSync={async (dryRun) => {
+          onUpdatePrefs(localPrefs);
+          await onTriggerSchwabSync(dryRun, localPrefs);
+        }}
+      />
 
       {/* Data Backup */}
       <div className="rounded-2xl bg-white border border-slate-200/80 p-5 flex flex-wrap items-center justify-between gap-3">

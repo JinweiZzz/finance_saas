@@ -68,6 +68,9 @@ export interface Holding {
   manual_price?: number | null;
   quote_symbol?: string;
   external_source?: string;
+  broker_account_id?: string | null;
+  external_position_key?: string | null;
+  source_asof?: string | null;
   tags: string[];
   notes?: string;
   is_active: boolean;
@@ -90,6 +93,12 @@ export interface Transaction {
   currency: CurrencyCode;
   realized_pnl_cny?: number;
   thesis?: string;
+  broker_account_id?: string | null;
+  source?: string;
+  external_transaction_id?: string | null;
+  external_leg_id?: string | null;
+  settlement_date?: string | null;
+  cost_basis_status?: string;
   created_at?: string;
 }
 
@@ -103,8 +112,126 @@ export interface CashFlow {
   currency: CurrencyCode;
   amount_cny: number;
   note?: string;
+  broker_account_id?: string | null;
+  source?: string;
+  is_internal_transfer?: boolean;
   created_at?: string;
 }
+
+export type BrokerConnectionStatus =
+  | 'not_configured'
+  | 'ready_for_auth'
+  | 'connected'
+  | 'authorization_required'
+  | 'paused'
+  | 'error';
+
+export interface BrokerConnection {
+  id: string;
+  owner: OwnerKey;
+  broker: 'schwab';
+  connection_label: string;
+  status: BrokerConnectionStatus;
+  sync_enabled: boolean;
+  reconcile_tolerance_usd: number;
+  cash_tolerance_usd: number;
+  last_authorized_at?: string | null;
+  refresh_expires_at?: string | null;
+  last_successful_sync_at?: string | null;
+  last_attempt_at?: string | null;
+  last_error_category?: string;
+  last_error_summary?: string;
+  updated_at?: string;
+}
+
+export interface BrokerAccount {
+  id: string;
+  connection_id: string;
+  broker: 'schwab';
+  masked_account_number: string;
+  display_name: string;
+  owner: OwnerKey;
+  platform: PlatformKey;
+  currency: CurrencyCode;
+  account_type: string;
+  is_enabled: boolean;
+  sync_cursor_date?: string | null;
+  last_successful_sync_at?: string | null;
+  last_reconcile_status: 'pending' | 'dry_run_pass' | 'reconciled' | 'reconcile_failed' | 'needs_review';
+}
+
+export interface BrokerAccountSnapshot {
+  id: string;
+  broker_account_id: string;
+  sync_run_id?: string | null;
+  source_asof: string;
+  fetched_at: string;
+  currency: CurrencyCode;
+  cash_balance_usd: number;
+  settled_cash_usd?: number | null;
+  unsettled_cash_usd?: number | null;
+  cash_sweep_usd?: number | null;
+  buying_power_usd?: number | null;
+  margin_debt_usd: number;
+  securities_value_usd: number;
+  liquidation_value_usd: number;
+  board_value_usd: number;
+  reconcile_diff_usd: number;
+  reconcile_status: 'pending' | 'dry_run_pass' | 'reconciled' | 'reconcile_failed' | 'needs_review';
+  positions_complete: boolean;
+  is_published: boolean;
+  notes?: string;
+}
+
+export interface BrokerSyncRun {
+  id: string;
+  connection_id?: string | null;
+  broker_account_id?: string | null;
+  trigger_source: string;
+  sync_scope: string;
+  status: string;
+  positions_fetched: number;
+  activities_fetched: number;
+  transactions_imported: number;
+  transactions_matched_manual: number;
+  reconciliation_pending_count: number;
+  reconcile_diff_usd: number;
+  error_category?: string;
+  error_summary?: string;
+  duration_ms: number;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface BrokerReconciliationItem {
+  id: string;
+  broker_account_id: string;
+  sync_run_id?: string | null;
+  item_type: string;
+  external_activity_id?: string | null;
+  local_tx_id?: string | null;
+  symbol: string;
+  trade_date?: string | null;
+  summary: string;
+  resolution_status: 'pending' | 'resolved' | 'ignored';
+  created_at: string;
+}
+
+export type TradingExecutionMode = 'PAPER' | 'LIVE_CONFIRM' | 'LIVE_AUTO';
+export type TradingOrderSide = 'BUY' | 'SELL';
+export type TradingTriggerDirection = 'CROSS_BELOW' | 'CROSS_ABOVE';
+export type TradingOrderStatus =
+  | 'CREATED'
+  | 'RESERVED'
+  | 'SUBMITTING'
+  | 'ACCEPTED'
+  | 'WORKING'
+  | 'PARTIALLY_FILLED'
+  | 'FILLED'
+  | 'CANCELED'
+  | 'REJECTED'
+  | 'EXPIRED'
+  | 'UNKNOWN';
 
 export interface MarketQuote {
   symbol: string;
