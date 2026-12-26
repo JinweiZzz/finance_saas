@@ -1849,4 +1849,54 @@ describe('computeTransactionRollback', () => {
     expect(plan.restoredAvgCost).toBe(3.8);
     expect(plan.cashPoolDirection).toBe('none');
   });
+
+  it('keeps monthly/weekly pure profit and return immune to avg_cost edits or importing old holdings with prior floating loss', () => {
+    const snapshots: PortfolioSnapshot[] = [
+      {
+        snapshot_date: '2026-12-07',
+        scope: 'all',
+        total_value_cny: 300000,
+        total_cost_cny: 295000,
+        total_pnl_cny: 5000,
+        daily_pnl_cny: 1000,
+        return_pct: 1.69,
+        unit_nav: 1.016949,
+      },
+      {
+        // Day 2: user edited historical avg_cost / imported old holding carrying -6,191 prior floating loss,
+        // while actual market gain on Day 2 was +1,558.71
+        snapshot_date: '2026-12-08',
+        scope: 'all',
+        total_value_cny: 350000,
+        total_cost_cny: 349632.83,
+        total_pnl_cny: 367.17,
+        daily_pnl_cny: 1558.71,
+        return_pct: 0.1,
+        unit_nav: 1.5894,
+      },
+      {
+        snapshot_date: '2026-12-09',
+        scope: 'all',
+        total_value_cny: 349000,
+        total_cost_cny: 349632.83,
+        total_pnl_cny: -632.83,
+        daily_pnl_cny: -1000,
+        return_pct: -0.18,
+        unit_nav: 1.5841,
+      },
+    ];
+
+    const stats = buildComparisonSeries({
+      snapshots,
+      benchmarks: [],
+      scope: 'all',
+      selectedBenchmarks: [],
+      startDate: '2026-12-01',
+      endDate: '2026-12-09',
+    });
+
+    // Cumulative pure profit from 12-07 close -> 12-09 is +1558.71 - 1000 = +558.71 (NOT -5632.83!)
+    expect(stats.portfolioPeriodProfitCny).toBeCloseTo(558.71, 2);
+    expect(stats.portfolioPeriodReturnPct).toBeGreaterThan(0);
+  });
 });

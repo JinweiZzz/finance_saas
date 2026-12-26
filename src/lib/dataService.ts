@@ -5,6 +5,8 @@ import {
   computeLiveUnitNav,
   computeRealizedPnlCny,
   enrichHoldings,
+  isProvidentFundHolding,
+  isReceivableHolding,
   isPureCashBalanceHolding,
   planCashPoolCredit,
   planCashPoolDeduction,
@@ -993,6 +995,36 @@ export async function saveManualSnapshotNow(
     const realizedPnlCny = computeRealizedPnlCny(params.transactions, scope, params.fxRates);
     const totalPnlCny = summary.totalPnlCny + realizedPnlCny;
 
+    // Sum net external cashflows & capture manual-NAV private fund deltas since prior snapshot
+    const earlier = params.snapshots
+      .filter((sn) => sn.scope === scope && sn.snapshot_date < params.todayDate && (Number(sn.total_value_cny) || 0) > 0)
+      .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date));
+    const prevSnap = earlier.length > 0 ? earlier[earlier.length - 1] : null;
+    const prevDate = prevSnap ? prevSnap.snapshot_date : '';
+    const prevManualNavPrices = prevSnap?.breakdown?.manual_nav_prices || {};
+    const manualNavPrices: Record<string, number> = {};
+    let manualNavDeltaCny = 0;
+
+    for (const item of enriched) {
+      if (
+        (item.market === 'PRIVATE_FUND' || item.market === 'FIXED') &&
+        item.quoteSource === 'manual' &&
+        item.manual_price != null &&
+        item.manual_price > 0 &&
+        !isReceivableHolding(item) &&
+        !isProvidentFundHolding(item)
+      ) {
+        const key = item.id || `${item.owner}:${item.platform}:${item.symbol}`;
+        manualNavPrices[key] = Number(item.manual_price.toFixed(6));
+        const prevManual = prevManualNavPrices[key];
+        if (prevManual != null && prevManual > 0 && Math.abs(item.manual_price - prevManual) > 1e-6) {
+          const rate = fxMap[`${item.currency}_CNY`] || 1;
+          manualNavDeltaCny += (item.manual_price - prevManual) * item.shares * rate;
+        }
+      }
+    }
+
+    const effectiveDailyPnlCny = summary.dailyPnlCny + manualNavDeltaCny;
     const unitNav = computeLiveUnitNav({
       snapshots: params.snapshots,
       cashFlows: params.cashFlows,
@@ -1003,17 +1035,14 @@ export async function saveManualSnapshotNow(
       investedValueCny: summary.investedValueCny,
       investedCostCny: summary.investedCostCny,
       realizedPnlCny,
+      dailyPnlCny: effectiveDailyPnlCny,
     });
     const netShares = unitNav > 0 ? summary.totalValueCny / unitNav : 0;
 
-    // Sum net external cashflows since latest strictly-earlier snapshot
-    const earlier = params.snapshots
-      .filter((sn) => sn.scope === scope && sn.snapshot_date < params.todayDate && (Number(sn.total_value_cny) || 0) > 0)
-      .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date));
-    const prevDate = earlier.length > 0 ? earlier[earlier.length - 1].snapshot_date : '';
     let netCfCny = 0;
     if (prevDate) {
       for (const cf of params.cashFlows) {
+        if (cf.is_internal_transfer) continue;
         if (!(prevDate < cf.flow_date && cf.flow_date <= params.todayDate)) continue;
         if (scope !== 'all' && cf.owner !== scope) continue;
         const amt = Math.abs(Number(cf.amount_cny) || 0);
@@ -1032,7 +1061,7 @@ export async function saveManualSnapshotNow(
       total_value_cny: Number(summary.totalValueCny.toFixed(2)),
       total_cost_cny: Number(summary.totalCostCny.toFixed(2)),
       total_pnl_cny: Number(totalPnlCny.toFixed(2)),
-      daily_pnl_cny: Number(summary.dailyPnlCny.toFixed(2)),
+      daily_pnl_cny: Number(effectiveDailyPnlCny.toFixed(2)),
       return_pct: Number(((unitNav - 1) * 100).toFixed(4)),
       unit_nav: Number(unitNav.toFixed(6)),
       net_shares: Number(netShares.toFixed(6)),
@@ -1044,6 +1073,7 @@ export async function saveManualSnapshotNow(
         by_underlying: byUnderlying,
         invested_value_cny: Number(summary.investedValueCny.toFixed(2)),
         invested_cost_cny: Number(summary.investedCostCny.toFixed(2)),
+        manual_nav_prices: manualNavPrices,
       },
     };
   });

@@ -272,6 +272,7 @@ export interface PortfolioSnapshot {
     by_underlying?: Record<string, number>;
     invested_value_cny?: number;
     invested_cost_cny?: number;
+    manual_nav_prices?: Record<string, number>;
   };
 }
 

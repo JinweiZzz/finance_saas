@@ -200,6 +200,7 @@ export function OverviewTab({
         investedValueCny: summary.investedValueCny,
         investedCostCny: summary.investedCostCny,
         realizedPnlCny,
+        dailyPnlCny: summary.dailyPnlCny,
       }),
     [
       snapshots,
@@ -211,6 +212,7 @@ export function OverviewTab({
       summary.investedValueCny,
       summary.investedCostCny,
       realizedPnlCny,
+      summary.dailyPnlCny,
     ]
   );
 

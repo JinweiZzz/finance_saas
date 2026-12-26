@@ -1085,8 +1085,10 @@ interface NormalizedSnapshotPoint {
   cost: number;
   totalPnl: number;
   dailyPnl: number;
+  hasDailyPnl: boolean;
   rawUnitNav: number;
   unitNav: number;
+  cumProfitCny: number;
 }
 
 function resolveSnapshotTotalPnl(s: PortfolioSnapshot): number {
@@ -1140,8 +1142,29 @@ function resolveSnapshotInvestedMetrics(s: PortfolioSnapshot): { value: number; 
  * - Explicit external deposits/withdrawals are naturally captured in `impliedFlow`
  *   (and fall back to `cashFlows` if historical cost basis is absent).
  */
+function calendarDaysBetween(prevIso: string, curIso: string): number {
+  const prevMs = Date.parse(`${prevIso}T00:00:00Z`);
+  const curMs = Date.parse(`${curIso}T00:00:00Z`);
+  if (!Number.isFinite(prevMs) || !Number.isFinite(curMs)) return 1;
+  return Math.max(0, Math.round((curMs - prevMs) / 86400000));
+}
+
+function resolveEffectiveStepPnl(
+  prev: NormalizedSnapshotPoint,
+  cur: Omit<NormalizedSnapshotPoint, 'unitNav' | 'cumProfitCny'>
+): number {
+  const rawStepPnl = cur.totalPnl - prev.totalPnl;
+  const gapDays = calendarDaysBetween(prev.date, cur.date);
+  if (cur.hasDailyPnl && gapDays <= 3) {
+    if (Math.abs(cur.dailyPnl) > 1e-6 || Math.abs(cur.cost - prev.cost) > 1) {
+      return cur.dailyPnl;
+    }
+  }
+  return rawStepPnl;
+}
+
 function reconstructUnitNavSeries(
-  rawPoints: Omit<NormalizedSnapshotPoint, 'unitNav'>[],
+  rawPoints: Omit<NormalizedSnapshotPoint, 'unitNav' | 'cumProfitCny'>[],
   cashFlows: CashFlow[] = [],
   scope: ScopeKey = 'all'
 ): NormalizedSnapshotPoint[] {
@@ -1157,22 +1180,26 @@ function reconstructUnitNavSeries(
         const derived = (cur.cost + cur.totalPnl) / cur.cost;
         if (derived > 0.01) initNav = derived;
       }
-      result.push({ ...cur, unitNav: Number(Math.max(0.01, initNav).toFixed(6)) });
+      result.push({
+        ...cur,
+        unitNav: Number(Math.max(0.01, initNav).toFixed(6)),
+        cumProfitCny: 0,
+      });
       continue;
     }
 
     const prev = result[i - 1];
     let nextNav = prev.unitNav;
+    const stepPnl = resolveEffectiveStepPnl(prev, cur);
+    const nextCumProfit = Number((prev.cumProfitCny + stepPnl).toFixed(2));
 
     if (prev.value > 0 && cur.value > 0) {
       if (prev.cost > 0 && cur.cost > 0) {
-        const stepPnl = cur.totalPnl - prev.totalPnl;
         const impliedFlow = cur.value - prev.value - stepPnl;
         const capitalBase = prev.value + impliedFlow;
         if (capitalBase > 1e-6) {
           nextNav = Math.max(0.01, prev.unitNav * (1 + stepPnl / capitalBase));
         } else {
-          // Extreme withdrawal exceeding prior value; fall back to cost-based step
           const fallbackBase = Math.max(cur.cost, cur.value);
           if (fallbackBase > 1e-6) {
             nextNav = Math.max(0.01, prev.unitNav * (1 + stepPnl / fallbackBase));
@@ -1196,7 +1223,11 @@ function reconstructUnitNavSeries(
       }
     }
 
-    result.push({ ...cur, unitNav: Number(nextNav.toFixed(6)) });
+    result.push({
+      ...cur,
+      unitNav: Number(nextNav.toFixed(6)),
+      cumProfitCny: nextCumProfit,
+    });
   }
 
   return result;
@@ -1212,6 +1243,7 @@ export function computeLiveUnitNav(params: {
   investedValueCny?: number;
   investedCostCny?: number;
   realizedPnlCny?: number;
+  dailyPnlCny?: number;
 }): number {
   const earlier = params.snapshots
     .filter(
@@ -1234,7 +1266,7 @@ export function computeLiveUnitNav(params: {
   const liveTotalPnl = params.totalValueCny - params.totalCostCny + realized;
 
   if (earlier.length > 0) {
-    const rawSeries: Omit<NormalizedSnapshotPoint, 'unitNav'>[] = earlier.map((s) => {
+    const rawSeries: Omit<NormalizedSnapshotPoint, 'unitNav' | 'cumProfitCny'>[] = earlier.map((s) => {
       const inv = resolveSnapshotInvestedMetrics(s);
       return {
         date: s.snapshot_date,
@@ -1242,17 +1274,20 @@ export function computeLiveUnitNav(params: {
         cost: inv.cost,
         totalPnl: resolveSnapshotTotalPnl(s),
         dailyPnl: Number(s.daily_pnl_cny) || 0,
+        hasDailyPnl: s.daily_pnl_cny != null && Number.isFinite(Number(s.daily_pnl_cny)),
         rawUnitNav: resolveSnapshotUnitNav(s),
       };
     });
 
     if (liveVal > 0) {
+      const hasLiveDaily = params.dailyPnlCny != null && Number.isFinite(Number(params.dailyPnlCny));
       rawSeries.push({
         date: params.todayDate,
         value: liveVal,
         cost: liveCost,
         totalPnl: liveTotalPnl,
-        dailyPnl: 0,
+        dailyPnl: hasLiveDaily ? Number(params.dailyPnlCny) : 0,
+        hasDailyPnl: hasLiveDaily,
         rawUnitNav: 1,
       });
     }
@@ -1324,7 +1359,7 @@ export function buildComparisonSeries(params: {
     dailyPnlPct?: number;
   };
 }): ComparisonStats {
-  const rawScoped: Omit<NormalizedSnapshotPoint, 'unitNav'>[] = params.snapshots
+  const rawScoped: Omit<NormalizedSnapshotPoint, 'unitNav' | 'cumProfitCny'>[] = params.snapshots
     .filter((s) => s.scope === params.scope)
     .map((s) => {
       const inv = resolveSnapshotInvestedMetrics(s);
@@ -1334,6 +1369,7 @@ export function buildComparisonSeries(params: {
         cost: inv.cost,
         totalPnl: resolveSnapshotTotalPnl(s),
         dailyPnl: Number(s.daily_pnl_cny) || 0,
+        hasDailyPnl: s.daily_pnl_cny != null && Number.isFinite(Number(s.daily_pnl_cny)),
         rawUnitNav: resolveSnapshotUnitNav(s),
       };
     })
@@ -1350,12 +1386,15 @@ export function buildComparisonSeries(params: {
       params.liveToday.investedCostCny != null && params.liveToday.investedCostCny > 0
         ? params.liveToday.investedCostCny
         : totalCost;
-    const liveEntry: Omit<NormalizedSnapshotPoint, 'unitNav'> = {
+    const hasLiveDaily =
+      params.liveToday.dailyPnlCny != null && Number.isFinite(Number(params.liveToday.dailyPnlCny));
+    const liveEntry: Omit<NormalizedSnapshotPoint, 'unitNav' | 'cumProfitCny'> = {
       date: params.liveToday.date,
       value: Math.round(invVal * 100) / 100,
       cost: Math.round(invCost * 100) / 100,
       totalPnl: Math.round((params.liveToday.totalValueCny - totalCost + realized) * 100) / 100,
-      dailyPnl: Number(params.liveToday.dailyPnlCny) || 0,
+      dailyPnl: hasLiveDaily ? Number(params.liveToday.dailyPnlCny) : 0,
+      hasDailyPnl: hasLiveDaily,
       rawUnitNav:
         params.liveToday.unitNav != null && params.liveToday.unitNav > 0
           ? params.liveToday.unitNav
@@ -1594,7 +1633,7 @@ export function buildComparisonSeries(params: {
   const endDate = filtered[filtered.length - 1].date;
   const baselineDate = baseline.date;
   const baseNavFactor = baseline.unitNav;
-  const baseTotalPnl = baseline.totalPnl;
+  const baseCumProfit = baseline.cumProfitCny;
 
   const benchBasePrice: Record<string, number> = {};
   for (const code of params.selectedBenchmarks) {
@@ -1611,7 +1650,7 @@ export function buildComparisonSeries(params: {
     const curFactor = p.unitNav;
     const relFactor = isAnchor ? 1 : baseNavFactor > 0 ? curFactor / baseNavFactor : 1;
     const relReturnPct = isAnchor ? 0 : Number(((relFactor - 1) * 100).toFixed(2));
-    const profitCny = isAnchor ? 0 : Number((p.totalPnl - baseTotalPnl).toFixed(2));
+    const profitCny = isAnchor ? 0 : Number((p.cumProfitCny - baseCumProfit).toFixed(2));
 
     if (relFactor > peakFactor) peakFactor = relFactor;
     const dd = peakFactor > 0 ? ((relFactor - peakFactor) / peakFactor) * 100 : 0;
