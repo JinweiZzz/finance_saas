@@ -7,6 +7,9 @@ export type Brief = {id:string, title:string, content:string}
 export type Instrument = {symbol:string, name:string}
 const known: [string,string,RegExp][] = [
   ['00100.HK','MiniMax', /MiniMax|稀宇|(?<!\d)00100(?!\d)|\b100\.HK\b/i],
+  ['159516','半导体设备 ETF', /(?<!\d)159516(?!\d)/],
+  ['002236','大华股份', /(?<!\d)002236(?!\d)|大华股份/],
+  ['515170','食品饮料 ETF', /(?<!\d)515170(?!\d)/],
   ['NVDA','英伟达', /\b(?:NVDA|Nvidia)\b|英伟达/i],
   ['GOOGL','谷歌 A', /\bGOOGL\b/i], ['GOOG','谷歌 C', /\bGOOG\b/i],
   ['META','Meta', /\bMETA\b/i], ['AVGO','博通', /\b(?:AVGO|Broadcom)\b|博通/i],
@@ -24,7 +27,7 @@ function instruments(text:string, holdings:Instrument[]) {
     labels.set('Google','Google · 谷歌')
   for(const h of holdings) {
     const code=h.symbol?.trim().toUpperCase().replace(/\.(SH|SZ|SS|US)$/,'')
-    if(!code || labels.has(code)) continue
+    if(!code || !/^[A-Z0-9][A-Z0-9.-]*$/.test(code) || labels.has(code)) continue
     const name=h.name?.trim() || ''
     const escaped=code.replace(/[.*+?^$\x7b\x7d()|[\]\\]/g,'\\export function parseBrief(row: Brief)')
     if(new RegExp('(?<![A-Z0-9])'+escaped+'(?![A-Z0-9])','i').test(body) ||

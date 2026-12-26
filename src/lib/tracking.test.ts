@@ -28,3 +28,8 @@ test('uses holding names, codes and HK aliases',()=>{
   const report=parseBrief({...raw,content:'MiniMax 00100.HK，样例公司及 510300'},[{name:'样例公司',symbol:'000001.SZ'}])!
   expect(report.symbols).toEqual(['00100.HK · MiniMax','000001 · 样例公司','510300'])
 })
+
+test('ignores empty portfolio placeholders and Markdown separators',()=>{
+  const row=parseBrief({...raw,content:'新闻 - 观点'},[{name:'示例',symbol:'-'}])!
+  expect(row.symbols).toEqual(['大盘与行业'])
+})
