@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildComparisonSeries,
+  buildPeriodProductBreakdown,
   buildPlatformInvestmentSummaries,
   buildProductReviewSummary,
   computeRealizedPnlCny,
@@ -1898,5 +1899,173 @@ describe('computeTransactionRollback', () => {
     // Cumulative pure profit from 12-07 close -> 12-09 is +1558.71 - 1000 = +558.71 (NOT -5632.83!)
     expect(stats.portfolioPeriodProfitCny).toBeCloseTo(558.71, 2);
     expect(stats.portfolioPeriodReturnPct).toBeGreaterThan(0);
+  });
+
+  it('computes per-product period return & PnL across today/week/month including closed holdings like SOXS', () => {
+    const snapshots: PortfolioSnapshot[] = [
+      {
+        snapshot_date: '2026-12-17',
+        scope: 'all',
+        total_value_cny: 100000,
+        total_cost_cny: 100000,
+        total_pnl_cny: 0,
+        daily_pnl_cny: 0,
+        return_pct: 0,
+        breakdown: {
+          by_holding: {
+            'joint:schwab:SOXS': {
+              symbol: 'SOXS',
+              name: 'DIREXION DAILY SEMICONDUCTOR BEAR 3X ETF',
+              platform: 'schwab',
+              owner: 'joint',
+              value_cny: 18000,
+              cost_cny: 20000,
+              daily_pnl_cny: -2000,
+              unrealized_pnl_cny: -2000,
+              is_active: true,
+            },
+          },
+        },
+      },
+      {
+        snapshot_date: '2026-12-18',
+        scope: 'all',
+        total_value_cny: 97000,
+        total_cost_cny: 100000,
+        total_pnl_cny: -3000,
+        daily_pnl_cny: -3000,
+        return_pct: -3,
+        breakdown: {
+          by_holding: {
+            'joint:schwab:SOXS': {
+              symbol: 'SOXS',
+              name: 'DIREXION DAILY SEMICONDUCTOR BEAR 3X ETF',
+              platform: 'schwab',
+              owner: 'joint',
+              value_cny: 14500,
+              cost_cny: 20000,
+              daily_pnl_cny: -3500,
+              unrealized_pnl_cny: -5500,
+              is_active: true,
+            },
+            'me:chuancai:515170': {
+              symbol: '515170',
+              name: '食品饮料ETF华夏',
+              platform: 'chuancai',
+              owner: 'me',
+              value_cny: 10500,
+              cost_cny: 10000,
+              daily_pnl_cny: 500,
+              unrealized_pnl_cny: 500,
+              is_active: true,
+            },
+          },
+        },
+      },
+      {
+        snapshot_date: '2026-12-22',
+        scope: 'all',
+        total_value_cny: 97300,
+        total_cost_cny: 100000,
+        total_pnl_cny: -2700,
+        daily_pnl_cny: 300,
+        return_pct: -2.7,
+        breakdown: {
+          by_holding: {
+            'me:chuancai:515170': {
+              symbol: '515170',
+              name: '食品饮料ETF华夏',
+              platform: 'chuancai',
+              owner: 'me',
+              value_cny: 10800,
+              cost_cny: 10000,
+              daily_pnl_cny: 300,
+              unrealized_pnl_cny: 800,
+              is_active: true,
+            },
+          },
+        },
+      },
+    ];
+
+    const holdings: Holding[] = [
+      {
+        id: 'h-soxs',
+        owner: 'joint',
+        platform: 'schwab',
+        symbol: 'SOXS',
+        name: 'DIREXION DAILY SEMICONDUCTOR BEAR 3X ETF',
+        market: 'US_STOCK',
+        underlying_class: 'US_EQUITY',
+        currency: 'USD',
+        shares: 0,
+        avg_cost: 50,
+        tags: [],
+        is_active: false,
+      },
+      {
+        id: 'h-515170',
+        owner: 'me',
+        platform: 'chuancai',
+        symbol: '515170',
+        name: '食品饮料ETF华夏',
+        market: 'CN_ETF',
+        underlying_class: 'CN_EQUITY',
+        currency: 'CNY',
+        shares: 20000,
+        avg_cost: 0.5,
+        tags: [],
+        is_active: true,
+      },
+    ];
+    const quotes: MarketQuote[] = [
+      { symbol: '515170', market: 'CN_ETF', currency: 'CNY', is_estimated: false, price: 0.54, prev_close: 0.525, updated_at: '2026-12-22T15:00:00Z' },
+    ];
+    const fxRates: FxRate[] = [
+      { pair: 'USD_CNY', rate: 7.0, updated_at: '2026-12-22T15:00:00Z' },
+    ];
+    const enriched = enrichHoldings(holdings, quotes, fxRates, 'all');
+
+    // Month view (baseline 12-17 -> 12-22): includes closed SOXS (-3500, -19.44%) and active 515170 (+800)
+    const monthRes = buildPeriodProductBreakdown({
+      snapshots,
+      enrichedHoldings: enriched,
+      allRawHoldings: holdings,
+      quotes,
+      fxRates,
+      transactions: [],
+      scope: 'all',
+      startDate: '2026-12-01',
+      endDate: '2026-12-22',
+      baselineDate: '2026-12-17',
+      todayDate: '2026-12-22',
+      isTodayOnly: false,
+    });
+    expect(monthRes.coverage).toBe('exact_snapshots');
+    const soxsMonth = monthRes.items.find((x) => x.symbol === 'SOXS');
+    const etfMonth = monthRes.items.find((x) => x.symbol === '515170');
+    expect(soxsMonth).toBeDefined();
+    expect(soxsMonth!.isActive).toBe(false);
+    expect(soxsMonth!.periodPnlCny).toBeCloseTo(-3500, 2);
+    expect(soxsMonth!.periodReturnPct).toBeCloseTo(-19.44, 1);
+    expect(etfMonth!.periodPnlCny).toBeCloseTo(800, 2);
+
+    // Week view (baseline 12-18 -> 12-22): SOXS already liquidated before week started -> excluded; 515170 = +300
+    const weekRes = buildPeriodProductBreakdown({
+      snapshots,
+      enrichedHoldings: enriched,
+      allRawHoldings: holdings,
+      quotes,
+      fxRates,
+      transactions: [],
+      scope: 'all',
+      startDate: '2026-12-21',
+      endDate: '2026-12-22',
+      baselineDate: '2026-12-18',
+      todayDate: '2026-12-22',
+      isTodayOnly: false,
+    });
+    expect(weekRes.items.find((x) => x.symbol === 'SOXS')).toBeUndefined();
+    expect(weekRes.items.find((x) => x.symbol === '515170')!.periodPnlCny).toBeCloseTo(300, 2);
   });
 });

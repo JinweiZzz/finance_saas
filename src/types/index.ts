@@ -254,6 +254,19 @@ export interface FxRate {
   updated_at?: string;
 }
 
+export interface SnapshotHoldingAttribution {
+  symbol: string;
+  name: string;
+  platform: PlatformKey;
+  owner: OwnerKey;
+  value_cny: number;
+  cost_cny: number;
+  daily_pnl_cny: number;
+  unrealized_pnl_cny: number;
+  realized_pnl_cny?: number;
+  is_active: boolean;
+}
+
 export interface PortfolioSnapshot {
   snapshot_date: string;
   scope: ScopeKey;
@@ -273,6 +286,7 @@ export interface PortfolioSnapshot {
     invested_value_cny?: number;
     invested_cost_cny?: number;
     manual_nav_prices?: Record<string, number>;
+    by_holding?: Record<string, SnapshotHoldingAttribution>;
   };
 }
 

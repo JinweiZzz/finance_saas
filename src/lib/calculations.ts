@@ -11,6 +11,7 @@ import type {
   PlatformKey,
   PortfolioSnapshot,
   ScopeKey,
+  SnapshotHoldingAttribution,
   Transaction,
   UnderlyingClass,
   UsQuoteMode,
@@ -2450,5 +2451,498 @@ export function computeTransactionRollback(
     cashPoolAmountNative: 0,
     cashPoolOwner,
     warning: '该类型为调账流水，无法自动推算调整前份额；可在下方直接填写需要恢复的目标份额。',
+  };
+}
+
+
+export interface PeriodProductAttribution {
+  key: string;
+  symbol: string;
+  name: string;
+  platforms: PlatformKey[];
+  owners: OwnerKey[];
+  periodPnlCny: number;
+  periodReturnPct: number;
+  capitalBaseCny: number;
+  currentValueCny: number;
+  realizedPnlInPeriodCny: number;
+  isActive: boolean;
+  activeDays: number;
+}
+
+export interface PeriodProductBreakdownResult {
+  items: PeriodProductAttribution[];
+  totalPnlCny: number;
+  coverage: 'exact_today' | 'exact_snapshots' | 'hybrid_fallback';
+  coveredDays: number;
+  totalDays: number;
+}
+
+function normalizeProductGroupKey(symbol: string, name: string): string {
+  const sym = (symbol || '').trim().toUpperCase();
+  if (sym && sym !== '-' && sym !== 'N/A') {
+    return sym;
+  }
+  return `NAME::${(name || '').trim()}`;
+}
+
+export function buildHoldingAttributionKey(params: {
+  owner: OwnerKey;
+  platform: PlatformKey;
+  symbol: string;
+  name: string;
+}): string {
+  const sym = (params.symbol || '').trim().toUpperCase();
+  const idPart = sym && sym !== '-' ? sym : (params.name || '').trim();
+  return `${params.owner}:${params.platform}:${idPart}`;
+}
+
+export function buildLiveDailyHoldingAttributionMap(params: {
+  enrichedHoldings: EnrichedHolding[];
+  allRawHoldings: Holding[];
+  quotes: MarketQuote[];
+  fxRates: FxRate[];
+  transactions: Transaction[];
+  scope: ScopeKey;
+  todayDate: string;
+  manualNavDeltaByHoldingId?: Record<string, number>;
+}): Record<string, SnapshotHoldingAttribution> {
+  const fxMap = buildFxMap(params.fxRates);
+  const quoteMap = new Map<string, MarketQuote>();
+  for (const q of params.quotes) {
+    quoteMap.set(q.symbol.trim().toUpperCase(), q);
+  }
+  const holdingById = new Map<string, Holding>();
+  for (const h of params.allRawHoldings) {
+    holdingById.set(h.id, h);
+  }
+
+  const out: Record<string, SnapshotHoldingAttribution> = {};
+
+  for (const h of params.enrichedHoldings) {
+    if (!isInvestmentHolding(h)) continue;
+    const key = buildHoldingAttributionKey({
+      owner: h.owner,
+      platform: h.platform,
+      symbol: h.symbol,
+      name: h.name,
+    });
+    const manualDelta = params.manualNavDeltaByHoldingId?.[h.id] || 0;
+    const dayPnl = h.dailyPnlCny + manualDelta;
+    const existing = out[key];
+    if (existing) {
+      existing.value_cny = Number((existing.value_cny + h.marketValueCny).toFixed(2));
+      existing.cost_cny = Number((existing.cost_cny + h.costBasisCny).toFixed(2));
+      existing.daily_pnl_cny = Number((existing.daily_pnl_cny + dayPnl).toFixed(2));
+      existing.unrealized_pnl_cny = Number((existing.unrealized_pnl_cny + h.totalPnlCny).toFixed(2));
+      existing.is_active = existing.is_active || (h.is_active && h.shares > 0);
+    } else {
+      out[key] = {
+        symbol: h.symbol,
+        name: h.name,
+        platform: h.platform,
+        owner: h.owner,
+        value_cny: Number(h.marketValueCny.toFixed(2)),
+        cost_cny: Number(h.costBasisCny.toFixed(2)),
+        daily_pnl_cny: Number(dayPnl.toFixed(2)),
+        unrealized_pnl_cny: Number(h.totalPnlCny.toFixed(2)),
+        realized_pnl_cny: 0,
+        is_active: Boolean(h.is_active && h.shares > 0),
+      };
+    }
+  }
+
+  for (const tx of params.transactions) {
+    if (params.scope !== 'all' && tx.owner !== params.scope) continue;
+    if (tx.tx_date !== params.todayDate) continue;
+    if (tx.tx_type !== 'sell' && tx.tx_type !== 'dividend') continue;
+    const matched = tx.holding_id ? holdingById.get(tx.holding_id) : undefined;
+    if (matched && !isInvestmentHolding(matched)) continue;
+
+    const key = buildHoldingAttributionKey({
+      owner: tx.owner,
+      platform: tx.platform,
+      symbol: tx.symbol,
+      name: tx.name || matched?.name || tx.symbol,
+    });
+    const fx = getFxToCny(tx.currency, fxMap);
+    const fee = Math.max(0, Number(tx.fee) || 0);
+    const shares = Math.max(0, Number(tx.shares) || 0);
+    const price = Number(tx.price) || 0;
+
+    let extraDayPnl = 0;
+    let extraRealized = Number(tx.realized_pnl_cny) || 0;
+    if (tx.tx_type === 'sell' && shares > 0 && price > 0) {
+      const q = quoteMap.get(tx.symbol.trim().toUpperCase());
+      const prevClose =
+        q && Number(q.prev_close) > 0
+          ? Number(q.prev_close)
+          : q && Number(q.price) > 0
+            ? Number(q.price)
+            : matched && Number(matched.avg_cost) > 0
+              ? Number(matched.avg_cost)
+              : price;
+      extraDayPnl = ((price - prevClose) * shares - fee) * fx;
+    } else if (tx.tx_type === 'dividend') {
+      const divCny = Math.abs(extraRealized) > 1e-6 ? extraRealized : Math.max(0, shares * price - fee) * fx;
+      extraRealized = divCny;
+    }
+
+    const existing = out[key];
+    if (existing) {
+      existing.daily_pnl_cny = Number((existing.daily_pnl_cny + extraDayPnl).toFixed(2));
+      existing.realized_pnl_cny = Number(((existing.realized_pnl_cny || 0) + extraRealized).toFixed(2));
+    } else {
+      out[key] = {
+        symbol: tx.symbol,
+        name: tx.name || matched?.name || tx.symbol,
+        platform: tx.platform,
+        owner: tx.owner,
+        value_cny: 0,
+        cost_cny: 0,
+        daily_pnl_cny: Number(extraDayPnl.toFixed(2)),
+        unrealized_pnl_cny: 0,
+        realized_pnl_cny: Number(extraRealized.toFixed(2)),
+        is_active: false,
+      };
+    }
+  }
+
+  return out;
+}
+
+export function buildPeriodProductBreakdown(params: {
+  snapshots: PortfolioSnapshot[];
+  enrichedHoldings: EnrichedHolding[];
+  allRawHoldings: Holding[];
+  quotes: MarketQuote[];
+  fxRates: FxRate[];
+  transactions: Transaction[];
+  scope: ScopeKey;
+  startDate: string | null;
+  endDate: string | null;
+  baselineDate: string;
+  todayDate: string;
+  isTodayOnly: boolean;
+}): PeriodProductBreakdownResult {
+  const fxMap = buildFxMap(params.fxRates);
+  const liveMap = buildLiveDailyHoldingAttributionMap({
+    enrichedHoldings: params.enrichedHoldings,
+    allRawHoldings: params.allRawHoldings,
+    quotes: params.quotes,
+    fxRates: params.fxRates,
+    transactions: params.transactions,
+    scope: params.scope,
+    todayDate: params.todayDate,
+  });
+
+  const activeGroupSet = new Set<string>();
+  const currentValueByGroup = new Map<string, number>();
+  for (const h of params.enrichedHoldings) {
+    if (!isInvestmentHolding(h)) continue;
+    const gKey = normalizeProductGroupKey(h.symbol, h.name);
+    if (h.is_active && h.shares > 0) activeGroupSet.add(gKey);
+    currentValueByGroup.set(gKey, (currentValueByGroup.get(gKey) || 0) + h.marketValueCny);
+  }
+
+  // Realized PnL and sold cost basis per product inside the requested window
+  const effStart = params.startDate || '';
+  const effEnd = params.endDate || params.todayDate;
+  const realizedByGroup = new Map<string, number>();
+  const soldNotionalByGroupDate = new Map<string, number>();
+  for (const tx of params.transactions) {
+    if (params.scope !== 'all' && tx.owner !== params.scope) continue;
+    if (effStart && tx.tx_date < effStart) continue;
+    if (effEnd && tx.tx_date > effEnd) continue;
+    if (tx.tx_type !== 'sell' && tx.tx_type !== 'dividend') continue;
+    const gKey = normalizeProductGroupKey(tx.symbol, tx.name);
+    const fx = getFxToCny(tx.currency, fxMap);
+    const rp =
+      Math.abs(Number(tx.realized_pnl_cny) || 0) > 1e-6
+        ? Number(tx.realized_pnl_cny)
+        : tx.tx_type === 'dividend'
+          ? Math.max(0, (Number(tx.shares) || 0) * (Number(tx.price) || 0) - (Number(tx.fee) || 0)) * fx
+          : 0;
+    realizedByGroup.set(gKey, (realizedByGroup.get(gKey) || 0) + rp);
+    if (tx.tx_type === 'sell') {
+      const proceedsCny = (Number(tx.shares) || 0) * (Number(tx.price) || 0) * fx;
+      const dKey = `${gKey}::${tx.tx_date}`;
+      soldNotionalByGroupDate.set(dKey, (soldNotionalByGroupDate.get(dKey) || 0) + proceedsCny);
+    }
+  }
+
+  // Helper to aggregate one or more daily maps into grouped PeriodProductAttribution[]
+  const aggregateDailyMaps = (
+    dailyEntries: { date: string; map: Record<string, SnapshotHoldingAttribution> }[]
+  ): PeriodProductAttribution[] => {
+    interface Acc {
+      key: string;
+      symbol: string;
+      name: string;
+      platforms: Set<PlatformKey>;
+      owners: Set<OwnerKey>;
+      periodPnlCny: number;
+      navFactor: number;
+      navChained: boolean;
+      maxCapitalBaseCny: number;
+      lastValueCny: number;
+      activeDays: number;
+    }
+    const accMap = new Map<string, Acc>();
+
+    for (const day of dailyEntries) {
+      // First merge across platforms/owners on this single day for each product group
+      const dayGroups = new Map<
+        string,
+        {
+          symbol: string;
+          name: string;
+          platforms: PlatformKey[];
+          owners: OwnerKey[];
+          dayPnl: number;
+          dayVal: number;
+          dayCost: number;
+          isActive: boolean;
+        }
+      >();
+
+      for (const entry of Object.values(day.map)) {
+        if (params.scope !== 'all' && entry.owner !== params.scope) continue;
+        const gKey = normalizeProductGroupKey(entry.symbol, entry.name);
+        const cur = dayGroups.get(gKey);
+        if (cur) {
+          cur.dayPnl += Number(entry.daily_pnl_cny) || 0;
+          cur.dayVal += Number(entry.value_cny) || 0;
+          cur.dayCost += Number(entry.cost_cny) || 0;
+          cur.isActive = cur.isActive || Boolean(entry.is_active);
+          if (!cur.platforms.includes(entry.platform)) cur.platforms.push(entry.platform);
+          if (!cur.owners.includes(entry.owner)) cur.owners.push(entry.owner);
+        } else {
+          dayGroups.set(gKey, {
+            symbol: entry.symbol,
+            name: entry.name,
+            platforms: [entry.platform],
+            owners: [entry.owner],
+            dayPnl: Number(entry.daily_pnl_cny) || 0,
+            dayVal: Number(entry.value_cny) || 0,
+            dayCost: Number(entry.cost_cny) || 0,
+            isActive: Boolean(entry.is_active),
+          });
+        }
+      }
+
+      for (const [gKey, dg] of dayGroups.entries()) {
+        let acc = accMap.get(gKey);
+        if (!acc) {
+          acc = {
+            key: gKey,
+            symbol: dg.symbol,
+            name: dg.name,
+            platforms: new Set<PlatformKey>(),
+            owners: new Set<OwnerKey>(),
+            periodPnlCny: 0,
+            navFactor: 1,
+            navChained: false,
+            maxCapitalBaseCny: 0,
+            lastValueCny: 0,
+            activeDays: 0,
+          };
+          accMap.set(gKey, acc);
+        }
+        for (const p of dg.platforms) acc.platforms.add(p);
+        for (const o of dg.owners) acc.owners.add(o);
+        if (dg.name && dg.name.length > acc.name.length) acc.name = dg.name;
+
+        const soldNotional = soldNotionalByGroupDate.get(`${gKey}::${day.date}`) || 0;
+        let dayBase = dg.dayVal + soldNotional - dg.dayPnl;
+        if (dayBase <= 1) {
+          dayBase = Math.max(acc.lastValueCny, dg.dayCost, soldNotional - dg.dayPnl);
+        }
+
+        acc.periodPnlCny += dg.dayPnl;
+        acc.activeDays += 1;
+        if (dayBase > acc.maxCapitalBaseCny) acc.maxCapitalBaseCny = dayBase;
+        if (dayBase > 1) {
+          const stepRet = dg.dayPnl / dayBase;
+          if (Number.isFinite(stepRet) && stepRet > -0.99 && stepRet < 10) {
+            acc.navFactor = Math.max(0.01, acc.navFactor * (1 + stepRet));
+            acc.navChained = true;
+          }
+        }
+        acc.lastValueCny = dg.dayVal;
+      }
+    }
+
+    const result: PeriodProductAttribution[] = [];
+    for (const acc of accMap.values()) {
+      const curVal = currentValueByGroup.get(acc.key) ?? acc.lastValueCny;
+      const isActive = activeGroupSet.has(acc.key);
+      const realizedInPeriod = realizedByGroup.get(acc.key) || 0;
+      const retPct = acc.navChained
+        ? (acc.navFactor - 1) * 100
+        : acc.maxCapitalBaseCny > 1
+          ? (acc.periodPnlCny / acc.maxCapitalBaseCny) * 100
+          : 0;
+      result.push({
+        key: acc.key,
+        symbol: acc.symbol,
+        name: acc.name,
+        platforms: Array.from(acc.platforms),
+        owners: Array.from(acc.owners),
+        periodPnlCny: Number(acc.periodPnlCny.toFixed(2)),
+        periodReturnPct: Number(retPct.toFixed(2)),
+        capitalBaseCny: Number(acc.maxCapitalBaseCny.toFixed(2)),
+        currentValueCny: Number(curVal.toFixed(2)),
+        realizedPnlInPeriodCny: Number(realizedInPeriod.toFixed(2)),
+        isActive,
+        activeDays: acc.activeDays,
+      });
+    }
+    return result;
+  };
+
+  // Mode 1: Single-day Today / Friday view
+  if (params.isTodayOnly) {
+    const items = aggregateDailyMaps([{ date: params.todayDate, map: liveMap }]);
+    const totalPnlCny = items.reduce((sum, item) => sum + item.periodPnlCny, 0);
+    return {
+      items,
+      totalPnlCny: Number(totalPnlCny.toFixed(2)),
+      coverage: 'exact_today',
+      coveredDays: 1,
+      totalDays: 1,
+    };
+  }
+
+  // Mode 2: Multi-day range using snapshots in (baselineDate, endDate]
+  const scopedSnaps = params.snapshots
+    .filter((s) => s.scope === params.scope)
+    .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date));
+
+  const targetDates = scopedSnaps.filter((s) => {
+    if (params.baselineDate && s.snapshot_date <= params.baselineDate) return false;
+    if (effEnd && s.snapshot_date > effEnd) return false;
+    return true;
+  });
+
+  const dailyMaps: { date: string; map: Record<string, SnapshotHoldingAttribution> }[] = [];
+  let coveredDays = 0;
+  let totalDays = 0;
+  let seenToday = false;
+
+  for (const snap of targetDates) {
+    totalDays += 1;
+    if (snap.snapshot_date === params.todayDate && Object.keys(liveMap).length > 0) {
+      dailyMaps.push({ date: snap.snapshot_date, map: liveMap });
+      coveredDays += 1;
+      seenToday = true;
+      continue;
+    }
+    const bh = snap.breakdown?.by_holding;
+    if (bh && Object.keys(bh).length > 0) {
+      dailyMaps.push({ date: snap.snapshot_date, map: bh });
+      coveredDays += 1;
+    }
+  }
+
+  if (!seenToday && effEnd >= params.todayDate && params.todayDate > params.baselineDate && Object.keys(liveMap).length > 0) {
+    totalDays += 1;
+    coveredDays += 1;
+    dailyMaps.push({ date: params.todayDate, map: liveMap });
+  }
+
+  if (totalDays > 0 && coveredDays === totalDays) {
+    const items = aggregateDailyMaps(dailyMaps);
+    const totalPnlCny = items.reduce((sum, item) => sum + item.periodPnlCny, 0);
+    return {
+      items,
+      totalPnlCny: Number(totalPnlCny.toFixed(2)),
+      coverage: 'exact_snapshots',
+      coveredDays,
+      totalDays,
+    };
+  }
+
+  // Mode 3: Fallback when older snapshots don't have breakdown.by_holding yet
+  const review = buildProductReviewSummary({
+    holdings: params.allRawHoldings,
+    quotes: params.quotes,
+    fxRates: params.fxRates,
+    transactions: params.transactions,
+    scope: params.scope,
+  });
+
+  const groupedFallback = new Map<
+    string,
+    {
+      symbol: string;
+      name: string;
+      platforms: Set<PlatformKey>;
+      owners: Set<OwnerKey>;
+      pnl: number;
+      base: number;
+      curVal: number;
+      realizedInPeriod: number;
+      isActive: boolean;
+    }
+  >();
+
+  for (const r of review.items) {
+    const isAct = r.status === 'active';
+    const gKey = normalizeProductGroupKey(r.symbol, r.name);
+    const periodRealized = realizedByGroup.get(gKey) || 0;
+    if (!isAct && Math.abs(periodRealized) <= 1e-6) continue;
+    const estPnl = isAct ? r.unrealizedPnlCny + periodRealized : periodRealized;
+    const estBase = r.investedCostCny > 1 ? r.investedCostCny : Math.max(r.currentValueCny, Math.abs(estPnl));
+
+    const existing = groupedFallback.get(gKey);
+    if (existing) {
+      existing.platforms.add(r.platform);
+      existing.owners.add(r.owner);
+      existing.pnl += isAct ? r.unrealizedPnlCny : 0;
+      existing.base += estBase;
+      existing.curVal += r.currentValueCny;
+      existing.isActive = existing.isActive || isAct;
+    } else {
+      groupedFallback.set(gKey, {
+        symbol: r.symbol,
+        name: r.name,
+        platforms: new Set<PlatformKey>([r.platform]),
+        owners: new Set<OwnerKey>([r.owner]),
+        pnl: estPnl,
+        base: estBase,
+        curVal: r.currentValueCny,
+        realizedInPeriod: periodRealized,
+        isActive: isAct,
+      });
+    }
+  }
+
+  const fallbackItems: PeriodProductAttribution[] = [];
+  for (const [gKey, acc] of groupedFallback.entries()) {
+    const retPct = acc.base > 1 ? (acc.pnl / acc.base) * 100 : 0;
+    fallbackItems.push({
+      key: gKey,
+      symbol: acc.symbol,
+      name: acc.name,
+      platforms: Array.from(acc.platforms),
+      owners: Array.from(acc.owners),
+      periodPnlCny: Number(acc.pnl.toFixed(2)),
+      periodReturnPct: Number(retPct.toFixed(2)),
+      capitalBaseCny: Number(acc.base.toFixed(2)),
+      currentValueCny: Number(acc.curVal.toFixed(2)),
+      realizedPnlInPeriodCny: Number(acc.realizedInPeriod.toFixed(2)),
+      isActive: acc.isActive,
+      activeDays: Math.max(1, coveredDays),
+    });
+  }
+
+  const totalPnlCny = fallbackItems.reduce((sum, item) => sum + item.periodPnlCny, 0);
+  return {
+    items: fallbackItems,
+    totalPnlCny: Number(totalPnlCny.toFixed(2)),
+    coverage: 'hybrid_fallback',
+    coveredDays,
+    totalDays: Math.max(1, totalDays),
   };
 }

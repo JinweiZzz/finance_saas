@@ -20,6 +20,7 @@ import {
 import { ArrowDownRight, ArrowUpRight, Calendar, Layers, RefreshCw, SlidersHorizontal, TrendingUp, Wallet } from 'lucide-react';
 import {
   buildComparisonSeries,
+  buildPeriodProductBreakdown,
   buildProductReviewSummary,
   computeLiveUnitNav,
   computeRealizedPnlCny,
@@ -116,6 +117,9 @@ export function OverviewTab({
   const [customEnd, setCustomEnd] = useState(todayStr);
   const [chartMode, setChartMode] = useState<'return' | 'profit'>('return');
   const [selectedBenchmarks, setSelectedBenchmarks] = useState<BenchmarkCode[]>(['CSI300', 'SP500']);
+  const [productFilter, setProductFilter] = useState<'all' | 'active' | 'closed'>('all');
+  const [productSortMode, setProductSortMode] = useState<'impact' | 'gain' | 'loss'>('impact');
+  const [showAllPeriodProducts, setShowAllPeriodProducts] = useState(false);
 
   const hide = prefs.hideAmounts;
   const scheme = prefs.colorScheme;
@@ -262,6 +266,72 @@ export function OverviewTab({
       realizedPnlCny,
     ]
   );
+
+  const isTodayOnlyRange = Boolean(
+    preset === 'today' ||
+      (effectiveRange.startDate &&
+        effectiveRange.endDate &&
+        effectiveRange.startDate === effectiveRange.endDate &&
+        effectiveRange.startDate === todayStr)
+  );
+
+  const periodProductBreakdown = useMemo(
+    () =>
+      buildPeriodProductBreakdown({
+        snapshots,
+        enrichedHoldings: holdings,
+        allRawHoldings,
+        quotes,
+        fxRates,
+        transactions,
+        scope,
+        startDate: effectiveRange.startDate,
+        endDate: effectiveRange.endDate,
+        baselineDate: comparison.baselineDate,
+        todayDate: todayStr,
+        isTodayOnly: isTodayOnlyRange,
+      }),
+    [
+      snapshots,
+      holdings,
+      allRawHoldings,
+      quotes,
+      fxRates,
+      transactions,
+      scope,
+      effectiveRange.startDate,
+      effectiveRange.endDate,
+      comparison.baselineDate,
+      todayStr,
+      isTodayOnlyRange,
+    ]
+  );
+
+  const displayedPeriodProducts = useMemo(() => {
+    const filtered = periodProductBreakdown.items.filter((item) => {
+      if (productFilter === 'active') return item.isActive;
+      if (productFilter === 'closed') return !item.isActive;
+      return true;
+    });
+    const metricOf = (item: (typeof filtered)[number]) =>
+      chartMode === 'return' ? item.periodReturnPct : item.periodPnlCny;
+    const sorted = [...filtered].sort((a, b) => {
+      const ma = metricOf(a);
+      const mb = metricOf(b);
+      if (productSortMode === 'gain') return mb - ma;
+      if (productSortMode === 'loss') return ma - mb;
+      return Math.abs(mb) - Math.abs(ma);
+    });
+    return sorted;
+  }, [periodProductBreakdown.items, productFilter, productSortMode, chartMode]);
+
+  const activePeriodLabel = useMemo(() => {
+    if (preset === 'today') return navWindow.isWeekend ? '周五' : '今日';
+    if (preset === 'custom') {
+      return `${(comparison.startDate || customStart || '').slice(5)} ~ ${(comparison.endDate || customEnd || '').slice(5)}`;
+    }
+    return PRESETS.find((p) => p.key === preset)?.label || '区间';
+  }, [preset, navWindow.isWeekend, comparison.startDate, comparison.endDate, customStart, customEnd]);
 
   const topMovers = useMemo(() => {
     return [...holdings]
@@ -744,6 +814,198 @@ export function OverviewTab({
             ) : (
               <div className="h-full flex items-center justify-center text-xs text-slate-400">
                 当前时间区间暂无历史快照，定时同步运行后会自动累计每日曲线
+              </div>
+            )}
+          </div>
+
+          {/* Per-product return & PnL attribution synchronized with selected timeframe & chartMode */}
+          <div className="pt-3.5 border-t border-slate-100 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs font-semibold text-slate-800">
+                  {activePeriodLabel}各标的{chartMode === 'return' ? '收益率与收益额' : '收益额与收益率'}明细
+                </h3>
+                <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                  共 {periodProductBreakdown.items.length} 个标的
+                  {periodProductBreakdown.items.some((x) => !x.isActive)
+                    ? ` · 含 ${periodProductBreakdown.items.filter((x) => !x.isActive).length} 个已清仓`
+                    : ''}
+                </span>
+                <span className="text-[10px] text-slate-400">
+                  {periodProductBreakdown.coverage === 'exact_today'
+                    ? '按当日行情实时计算'
+                    : periodProductBreakdown.coverage === 'exact_snapshots'
+                      ? `按 ${periodProductBreakdown.coveredDays} 个交易日逐日快照汇总`
+                      : '部分早期日期按持仓与区间流水估算'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <div className="inline-flex rounded-lg bg-slate-100 p-0.5">
+                  {(
+                    [
+                      { key: 'all', label: '全部' },
+                      { key: 'active', label: '在持' },
+                      { key: 'closed', label: '已清仓' },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.key}
+                      type="button"
+                      onClick={() => setProductFilter(f.key)}
+                      className={`px-2 py-0.5 rounded-md cursor-pointer transition ${
+                        productFilter === f.key
+                          ? 'bg-white text-slate-900 shadow-xs font-medium'
+                          : 'text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="inline-flex rounded-lg bg-slate-100 p-0.5">
+                  {(
+                    [
+                      { key: 'impact', label: '影响最大' },
+                      { key: 'gain', label: '盈利优先' },
+                      { key: 'loss', label: '亏损优先' },
+                    ] as const
+                  ).map((s) => (
+                    <button
+                      key={s.key}
+                      type="button"
+                      onClick={() => setProductSortMode(s.key)}
+                      className={`px-2 py-0.5 rounded-md cursor-pointer transition ${
+                        productSortMode === s.key
+                          ? 'bg-white text-slate-900 shadow-xs font-medium'
+                          : 'text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      {s.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {displayedPeriodProducts.length > 0 ? (
+              (() => {
+                const maxAbsMetric = Math.max(
+                  ...displayedPeriodProducts.map((item) =>
+                    Math.abs(chartMode === 'return' ? item.periodReturnPct : item.periodPnlCny)
+                  ),
+                  0.01
+                );
+                const visibleRows = showAllPeriodProducts
+                  ? displayedPeriodProducts
+                  : displayedPeriodProducts.slice(0, 8);
+                return (
+                  <div className="space-y-1">
+                    <div className="grid grid-cols-12 text-[10px] text-slate-400 px-2 pb-0.5">
+                      <span className="col-span-5">标的 / 平台</span>
+                      <span className="col-span-3 hidden sm:block">波动占比</span>
+                      <span className="col-span-4 sm:col-span-2 text-right">
+                        {chartMode === 'return' ? '区间收益率' : '区间收益额'}
+                      </span>
+                      <span className="col-span-3 sm:col-span-2 text-right">
+                        {chartMode === 'return' ? '区间收益额' : '区间收益率'}
+                      </span>
+                    </div>
+                    <div className="divide-y divide-slate-100 rounded-xl border border-slate-100 bg-slate-50/40">
+                      {visibleRows.map((item) => {
+                        const primaryVal = chartMode === 'return' ? item.periodReturnPct : item.periodPnlCny;
+                        const barWidthPct = Math.min(100, Math.max(4, (Math.abs(primaryVal) / maxAbsMetric) * 100));
+                        const isPositive = primaryVal > 0;
+                        const isNegative = primaryVal < 0;
+                        const barColor = isPositive
+                          ? scheme === 'cn'
+                            ? 'bg-rose-400'
+                            : 'bg-emerald-400'
+                          : isNegative
+                            ? scheme === 'cn'
+                              ? 'bg-emerald-400'
+                              : 'bg-rose-400'
+                            : 'bg-slate-300';
+                        const platformText = item.platforms
+                          .map((p) => PLATFORM_META[p]?.label || p)
+                          .join(' · ');
+                        return (
+                          <button
+                            key={item.key}
+                            type="button"
+                            onClick={() => {
+                              if (item.symbol && item.symbol !== '-') {
+                                onSelectSymbolNote(item.symbol);
+                              }
+                            }}
+                            className="w-full grid grid-cols-12 items-center gap-2 px-2.5 py-2 text-left text-xs hover:bg-white transition cursor-pointer"
+                          >
+                            <div className="col-span-5 min-w-0">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-medium text-slate-800 truncate">{item.name}</span>
+                                {!item.isActive && (
+                                  <span className="shrink-0 text-[10px] px-1.5 py-0.2 rounded bg-slate-200/80 text-slate-600">
+                                    已清仓
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-slate-400 truncate">
+                                {item.symbol !== '-' ? `${item.symbol} · ` : ''}
+                                {platformText}
+                              </div>
+                            </div>
+
+                            <div className="col-span-3 hidden sm:flex items-center">
+                              <div className="w-full h-1.5 rounded-full bg-slate-200/70 overflow-hidden">
+                                <div className={`h-full rounded-full ${barColor}`} style={{ width: `${barWidthPct}%` }} />
+                              </div>
+                            </div>
+
+                            <div
+                              className={`col-span-4 sm:col-span-2 text-right font-semibold tabular-nums ${pnlColorClass(
+                                primaryVal,
+                                scheme
+                              )}`}
+                            >
+                              {chartMode === 'return'
+                                ? formatPct(item.periodReturnPct)
+                                : formatMoney(item.periodPnlCny, 'CNY', { signed: true, hide })}
+                            </div>
+
+                            <div
+                              className={`col-span-3 sm:col-span-2 text-right text-[11px] tabular-nums ${pnlColorClass(
+                                chartMode === 'return' ? item.periodPnlCny : item.periodReturnPct,
+                                scheme
+                              )}`}
+                            >
+                              {chartMode === 'return'
+                                ? formatMoney(item.periodPnlCny, 'CNY', { signed: true, hide })
+                                : formatPct(item.periodReturnPct)}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {displayedPeriodProducts.length > 8 && (
+                      <div className="pt-1 text-center">
+                        <button
+                          type="button"
+                          onClick={() => setShowAllPeriodProducts((v) => !v)}
+                          className="text-[11px] text-sky-600 hover:text-sky-700 font-medium cursor-pointer"
+                        >
+                          {showAllPeriodProducts
+                            ? '收起部分标的'
+                            : `展开全部 ${displayedPeriodProducts.length} 个标的`}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()
+            ) : (
+              <div className="rounded-xl border border-slate-100 bg-slate-50/50 py-4 text-center text-xs text-slate-400">
+                该筛选条件下暂无标的收益记录
               </div>
             )}
           </div>

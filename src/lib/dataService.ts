@@ -2,6 +2,7 @@ import { supabase } from './supabase';
 import { toRawHolding, type OperationUndoEntry } from './undoHistory';
 import {
   buildFxMap,
+  buildLiveDailyHoldingAttributionMap,
   computeLiveUnitNav,
   computeRealizedPnlCny,
   enrichHoldings,
@@ -1003,6 +1004,7 @@ export async function saveManualSnapshotNow(
     const prevDate = prevSnap ? prevSnap.snapshot_date : '';
     const prevManualNavPrices = prevSnap?.breakdown?.manual_nav_prices || {};
     const manualNavPrices: Record<string, number> = {};
+    const manualNavDeltaByHoldingId: Record<string, number> = {};
     let manualNavDeltaCny = 0;
 
     for (const item of enriched) {
@@ -1019,10 +1021,23 @@ export async function saveManualSnapshotNow(
         const prevManual = prevManualNavPrices[key];
         if (prevManual != null && prevManual > 0 && Math.abs(item.manual_price - prevManual) > 1e-6) {
           const rate = fxMap[`${item.currency}_CNY`] || 1;
-          manualNavDeltaCny += (item.manual_price - prevManual) * item.shares * rate;
+          const delta = (item.manual_price - prevManual) * item.shares * rate;
+          manualNavDeltaCny += delta;
+          if (item.id) manualNavDeltaByHoldingId[item.id] = delta;
         }
       }
     }
+
+    const byHolding = buildLiveDailyHoldingAttributionMap({
+      enrichedHoldings: enriched,
+      allRawHoldings: params.holdings,
+      quotes: params.quotes,
+      fxRates: params.fxRates,
+      transactions: params.transactions,
+      scope,
+      todayDate: params.todayDate,
+      manualNavDeltaByHoldingId,
+    });
 
     const effectiveDailyPnlCny = summary.dailyPnlCny + manualNavDeltaCny;
     const unitNav = computeLiveUnitNav({
@@ -1074,6 +1089,7 @@ export async function saveManualSnapshotNow(
         invested_value_cny: Number(summary.investedValueCny.toFixed(2)),
         invested_cost_cny: Number(summary.investedCostCny.toFixed(2)),
         manual_nav_prices: manualNavPrices,
+        by_holding: byHolding,
       },
     };
   });
