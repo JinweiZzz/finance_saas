@@ -359,7 +359,7 @@ export default function App() {
     { key: 'overview', label: '总览看板', icon: LayoutDashboard },
     { key: 'holdings', label: '持仓管理', icon: Briefcase },
     { key: 'trading', label: '交易中心', icon: Zap },
-    { key: 'tracking', label: '操作跟踪', icon: Newspaper },
+    { key: 'tracking', label: '监督信号', icon: Newspaper },
     { key: 'journal', label: '投资复盘', icon: BookOpen },
     { key: 'settings', label: '设置', icon: Settings },
   ];
@@ -897,7 +897,7 @@ export default function App() {
           <TradingCenterTab holdings={data.holdings} quotes={effectiveQuotes} />
         )}
 
-        {tab === 'tracking' && <TrackingTab key={session?.user.id ?? 'demo'} demo={demoMode} hidden={prefs.hideAmounts} />}
+        {tab === 'tracking' && <TrackingTab holdings={data.holdings} key={session?.user.id ?? 'demo'} demo={demoMode} hidden={prefs.hideAmounts} />}
 
         {tab === 'journal' && (
           <JournalTab
