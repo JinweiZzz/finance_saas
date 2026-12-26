@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import {
   BookOpen,
+  Newspaper,
   Briefcase,
   Eye,
   EyeOff,
@@ -45,6 +46,7 @@ import type { LocalPreferences, ScopeKey, UsQuoteMode } from './types';
 import { LoginGate } from './components/LoginGate';
 import { OverviewTab } from './components/OverviewTab';
 import { HoldingsTab } from './components/HoldingsTab';
+import { TrackingTab } from './components/TrackingTab';
 import { JournalTab } from './components/JournalTab';
 import { SettingsTab } from './components/SettingsTab';
 import { TradingCenterTab } from './components/TradingCenterTab';
@@ -61,7 +63,7 @@ import {
   type OperationUndoEntry,
 } from './lib/undoHistory';
 
-type TabKey = 'overview' | 'holdings' | 'trading' | 'journal' | 'settings';
+type TabKey = 'overview' | 'holdings' | 'trading' | 'journal' | 'tracking' | 'settings';
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
@@ -357,6 +359,7 @@ export default function App() {
     { key: 'overview', label: '总览看板', icon: LayoutDashboard },
     { key: 'holdings', label: '持仓管理', icon: Briefcase },
     { key: 'trading', label: '交易中心', icon: Zap },
+    { key: 'tracking', label: '操作跟踪', icon: Newspaper },
     { key: 'journal', label: '投资复盘', icon: BookOpen },
     { key: 'settings', label: '设置', icon: Settings },
   ];
@@ -369,10 +372,10 @@ export default function App() {
   ];
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-20 md:pb-8">
+    <div className="min-h-screen bg-slate-50 pb-20 xl:pb-8">
       <header className="sticky top-0 z-30 bg-white/90 backdrop-blur border-b border-slate-200/80">
         <div className="max-w-7xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-6">
+          <div className="flex items-center gap-3">
             <div className="flex items-center gap-2">
               <div className="w-8 h-8 rounded-xl bg-slate-900 text-sky-400 flex items-center justify-center font-bold text-xs">
                 PD
@@ -385,7 +388,7 @@ export default function App() {
               </div>
             </div>
 
-            <nav className="hidden md:flex items-center gap-1">
+            <nav className="hidden xl:flex items-center gap-1">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = tab === item.key;
@@ -394,7 +397,7 @@ export default function App() {
                     key={item.key}
                     type="button"
                     onClick={() => setTab(item.key)}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer ${
+                    className={`inline-flex items-center gap-1.5 px-2 py-1.5 rounded-xl text-xs whitespace-nowrap font-medium transition cursor-pointer ${
                       active ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
                     }`}
                   >
@@ -894,6 +897,8 @@ export default function App() {
           <TradingCenterTab holdings={data.holdings} quotes={effectiveQuotes} />
         )}
 
+        {tab === 'tracking' && <TrackingTab key={session?.user.id ?? 'demo'} demo={demoMode} hidden={prefs.hideAmounts} />}
+
         {tab === 'journal' && (
           <JournalTab
             notes={data.notes}
@@ -1122,7 +1127,7 @@ export default function App() {
         }}
       />
 
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 grid grid-cols-5 px-2 py-1.5">
+      <nav className="xl:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 grid grid-cols-6 px-1 py-1.5">
         {navItems.map((item) => {
           const Icon = item.icon;
           const active = tab === item.key;
