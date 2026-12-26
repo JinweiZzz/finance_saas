@@ -214,7 +214,7 @@ export async function fetchWorkspaceData(demoMode: boolean): Promise<WorkspaceDa
     sb.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: false }).range(0, 999),
     sb.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: false }).range(1000, 1999),
     sb.from('benchmark_history').select('benchmark_code,trade_date,close_price').order('trade_date', { ascending: false }).range(2000, 2999),
-    sb.from('journal_notes').select('*').order('is_pinned', { ascending: false }).order('updated_at', { ascending: false }),
+    sb.from('journal_notes').select('*').not('title', 'like', 'PDTRACK/%').order('is_pinned', { ascending: false }).order('updated_at', { ascending: false }),
     sb.from('note_comments').select('*').order('created_at', { ascending: true }),
     fetchAllPaginatedRows<Transaction>(async (from, to) => {
       const r = await sb.from('transactions').select('*').order('tx_date', { ascending: false }).range(from, to);
