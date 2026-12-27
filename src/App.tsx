@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import {
-  BookOpen,
-  Newspaper,
+  FolderOpen,
   Briefcase,
   Eye,
   EyeOff,
@@ -46,6 +45,7 @@ import type { LocalPreferences, ScopeKey, UsQuoteMode } from './types';
 import { LoginGate } from './components/LoginGate';
 import { OverviewTab } from './components/OverviewTab';
 import { HoldingsTab } from './components/HoldingsTab';
+import { InformationNav, isInformationTab } from './components/InformationNav';
 import { TrackingTab } from './components/TrackingTab';
 import { JournalTab } from './components/JournalTab';
 import { SettingsTab } from './components/SettingsTab';
@@ -356,12 +356,16 @@ export default function App() {
     );
   }
 
+  function selectSection(key: TabKey) {
+    setTab(key);
+    if (isInformationTab(key)) window.scrollTo(0, 0);
+  }
+
   const navItems: { key: TabKey; label: string; icon: typeof LayoutDashboard }[] = [
     { key: 'overview', label: '总览看板', icon: LayoutDashboard },
     { key: 'holdings', label: '持仓管理', icon: Briefcase },
     { key: 'trading', label: '交易中心', icon: Zap },
-    { key: 'tracking', label: '监督信号', icon: Newspaper },
-    { key: 'journal', label: '投资复盘', icon: BookOpen },
+    { key: isInformationTab(tab) ? tab : 'tracking', label: '信息整理', icon: FolderOpen },
     { key: 'settings', label: '设置', icon: Settings },
   ];
 
@@ -397,7 +401,7 @@ export default function App() {
                   <button
                     key={item.key}
                     type="button"
-                    onClick={() => setTab(item.key)}
+                    onClick={() => selectSection(item.key)}
                     className={`inline-flex items-center gap-1.5 px-2 py-1.5 rounded-xl text-xs whitespace-nowrap font-medium transition cursor-pointer ${
                       active ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
                     }`}
@@ -901,6 +905,7 @@ export default function App() {
           <TradingCenterTab holdings={data.holdings} quotes={effectiveQuotes} />
         )}
 
+        {isInformationTab(tab) && <InformationNav current={tab} onSelect={setTab} />}
         {tab === 'tracking' && <TrackingTab trades={data.transactions} reload={reload} holdings={data.holdings} key={session?.user.id ?? 'demo'} demo={demoMode} hidden={prefs.hideAmounts} />}
 
         {tab === 'journal' && (
@@ -1131,7 +1136,7 @@ export default function App() {
         }}
       />
 
-      <nav className="xl:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 grid grid-cols-6 px-1 py-1.5">
+      <nav className="xl:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 grid grid-cols-5 px-1 py-1.5">
         {navItems.map((item) => {
           const Icon = item.icon;
           const active = tab === item.key;
@@ -1139,7 +1144,7 @@ export default function App() {
             <button
               key={item.key}
               type="button"
-              onClick={() => setTab(item.key)}
+              onClick={() => selectSection(item.key)}
               className={`flex flex-col items-center justify-center py-1 rounded-xl text-[11px] font-medium cursor-pointer ${
                 active ? 'text-slate-900 font-semibold' : 'text-slate-400'
               }`}
