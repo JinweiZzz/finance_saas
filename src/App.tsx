@@ -897,7 +897,7 @@ export default function App() {
           <TradingCenterTab holdings={data.holdings} quotes={effectiveQuotes} />
         )}
 
-        {tab === 'tracking' && <TrackingTab holdings={data.holdings} key={session?.user.id ?? 'demo'} demo={demoMode} hidden={prefs.hideAmounts} />}
+        {tab === 'tracking' && <TrackingTab trades={data.transactions} reload={reload} holdings={data.holdings} key={session?.user.id ?? 'demo'} demo={demoMode} hidden={prefs.hideAmounts} />}
 
         {tab === 'journal' && (
           <JournalTab
