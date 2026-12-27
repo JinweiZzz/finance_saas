@@ -217,7 +217,7 @@ export function TradingCenterTab({ holdings, quotes }: TradingCenterTabProps) {
             </span>
             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-slate-200 text-[11px]">
               <Lock className="w-3 h-3" />
-              LIVE_CONFIRM / LIVE_AUTO：后端已硬关闭（0 实盘写请求）
+              下方为本地沙箱，与云端夜间托管独立
             </span>
           </div>
 
@@ -229,8 +229,8 @@ export function TradingCenterTab({ holdings, quotes }: TradingCenterTabProps) {
                 updateSandbox(next);
                 setBannerMsg(
                   next.globalEmergencyPause
-                    ? '已开启全局紧急暂停：拦截全部新委托；已挂单仍保留追踪且不会自动撤单。'
-                    : '已解除全局紧急暂停（旧信号不会自动补发）。'
+                    ? '已开启本地沙箱暂停：拦截全部新委托；已挂单仍保留追踪且不会自动撤单。'
+                    : '已解除本地沙箱暂停（旧信号不会自动补发）。'
                 );
               }}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium cursor-pointer ${
@@ -240,7 +240,7 @@ export function TradingCenterTab({ holdings, quotes }: TradingCenterTabProps) {
               }`}
             >
               <PauseCircle className="w-3.5 h-3.5" />
-              {sandbox.globalEmergencyPause ? '解除全局紧急暂停' : '全局紧急暂停'}
+              {sandbox.globalEmergencyPause ? '解除本地沙箱暂停' : '本地沙箱暂停'}
             </button>
 
             <button
@@ -278,7 +278,7 @@ export function TradingCenterTab({ holdings, quotes }: TradingCenterTabProps) {
         {sandbox.globalEmergencyPause && (
           <div className="rounded-xl bg-rose-500/20 border border-rose-400/40 px-3.5 py-2 text-xs text-rose-100 flex items-center gap-2">
             <ShieldAlert className="w-4 h-4 shrink-0" />
-            <span>全局紧急暂停生效中：停止发送任何新委托；已存在的挂单继续追踪，暂停不会自动撤掉券商挂单。</span>
+            <span>本地沙箱暂停生效中：停止发送任何新委托；已存在的挂单继续追踪，暂停不会自动撤掉券商挂单。</span>
           </div>
         )}
       </div>
