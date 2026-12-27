@@ -49,6 +49,7 @@ import { HoldingsTab } from './components/HoldingsTab';
 import { TrackingTab } from './components/TrackingTab';
 import { JournalTab } from './components/JournalTab';
 import { SettingsTab } from './components/SettingsTab';
+import { NightDesk } from './components/NightDesk';
 import { TradingCenterTab } from './components/TradingCenterTab';
 import { ManualUpdateModal, type ManualUpdateTab } from './components/ManualUpdateModal';
 import { RollbackModal } from './components/RollbackModal';
@@ -893,6 +894,9 @@ export default function App() {
           />
         )}
 
+        {tab === 'trading' && (
+          <div className="mb-5"><NightDesk demo={demoMode} hidden={prefs.hideAmounts} key={session?.user.id ?? 'demo'} /></div>
+        )}
         {tab === 'trading' && (
           <TradingCenterTab holdings={data.holdings} quotes={effectiveQuotes} />
         )}
