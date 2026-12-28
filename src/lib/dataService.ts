@@ -983,7 +983,7 @@ export async function saveManualSnapshotNow(
   const scopes: ScopeKey[] = ['all', 'me', 'partner', 'joint'];
 
   const built: PortfolioSnapshot[] = scopes.map((scope) => {
-    const enriched = enrichHoldings(params.holdings, params.quotes, params.fxRates, scope);
+    const enriched = enrichHoldings(params.holdings, params.quotes, params.fxRates, scope, new Date(), params.transactions, params.todayDate);
     const summary = summarizePortfolio(
       enriched,
       params.transactions,
@@ -1052,7 +1052,7 @@ export async function saveManualSnapshotNow(
       realizedPnlCny,
       dailyPnlCny: effectiveDailyPnlCny,
     });
-    const netShares = unitNav > 0 ? summary.totalValueCny / unitNav : 0;
+    const netShares = unitNav > 0 ? (summary.investedValueCny || summary.totalValueCny) / unitNav : 0;
 
     let netCfCny = 0;
     if (prevDate) {

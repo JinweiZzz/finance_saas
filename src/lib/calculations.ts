@@ -605,12 +605,24 @@ export function shiftToPreviousWeekdayYmd(ymd: string): string {
   return formatUtcDateYmd(ms - offsetDays * 86400 * 1000);
 }
 
+function supportsTradePnl(h: Holding): boolean {
+  return ['HK_STOCK', 'CN_STOCK', 'CN_ETF', 'US_STOCK', 'US_ETF'].includes(h.market);
+}
+
+// Active buys are reflected in the holding row. Closed lots need the
+// same correction in the sale attribution, even with zero closing shares.
+function closedBuy(tx: Transaction, h?: Holding): boolean {
+  return tx.tx_type === 'buy' && !!h && !h.is_active && supportsTradePnl(h);
+}
+
 export function enrichHoldings(
   holdings: Holding[],
   quotes: MarketQuote[],
   fxRates: FxRate[],
   scope: ScopeKey = 'all',
-  now: Date = new Date()
+  now: Date = new Date(),
+  transactions: Transaction[] = [],
+  tradingDate?: string
 ): EnrichedHolding[] {
   const fxMap = buildFxMap(fxRates);
   const navWindow = resolveFundNavDisplayWindow(now);
@@ -623,6 +635,8 @@ export function enrichHoldings(
     (h) => h.is_active && (scope === 'all' || h.owner === scope)
   );
 
+  const day = tradingDate ?? navWindow.displayTradingDate;
+  const buys = transactions.filter(tx => tx.tx_type === 'buy' && tx.tx_date === day && tx.shares > 0 && tx.price > 0);
   const prelim = filtered.map((h) => {
     const shares = Number(h.shares) || 0;
     const avgCost = Number(h.avg_cost) || 0;
@@ -725,7 +739,16 @@ export function enrichHoldings(
     if (isNavPending) {
       changePct = 0;
     }
-    const dailyPnlCny = isNavPending ? 0 : shares * (livePrice - prevClose) * fxRateToCny;
+    // Remove pre-purchase price moves from closing inventory, once per fill.
+    let dayMove = shares * (livePrice - prevClose);
+    if (supportsTradePnl(h)) {
+      for (const tx of buys) {
+        if (tx.owner !== h.owner || tx.platform !== h.platform || tx.currency !== h.currency) continue;
+        if (tx.holding_id ? tx.holding_id !== h.id : tx.symbol.trim().toUpperCase() !== h.symbol.trim().toUpperCase()) continue;
+        dayMove += (prevClose - Number(tx.price)) * Number(tx.shares) - Math.max(0, Number(tx.fee) || 0);
+      }
+    }
+    const dailyPnlCny = isNavPending ? 0 : dayMove * fxRateToCny;
 
     return {
       ...h,
@@ -851,10 +874,11 @@ export function summarizePortfolio(
   let soldTodayPrevCloseCny = 0;
   for (const tx of transactions) {
     if (scope !== 'all' && tx.owner !== scope) continue;
-    if (tx.tx_type !== 'sell' || tx.tx_date !== effectiveToday) continue;
+    if (tx.tx_date !== effectiveToday) continue;
     const matchedH =
       (tx.holding_id ? holdingById.get(tx.holding_id) : undefined) ||
       holdingBySym.get(`${tx.owner}::${tx.platform}::${tx.symbol.trim().toUpperCase()}`);
+    if (tx.tx_type !== 'sell' && !closedBuy(tx, matchedH)) continue;
     if (matchedH && !isInvestmentHolding(matchedH)) continue;
 
     const soldShares = Math.max(0, Number(tx.shares) || 0);
@@ -875,8 +899,8 @@ export function summarizePortfolio(
 
     const txFx = getFxToCny(tx.currency, fxMap);
     const fee = Math.max(0, Number(tx.fee) || 0);
-    soldTodayDailyPnlCny += ((sellPrice - prevClose) * soldShares - fee) * txFx;
-    soldTodayPrevCloseCny += soldShares * prevClose * txFx;
+    soldTodayDailyPnlCny += ((tx.tx_type === 'buy' ? prevClose - sellPrice : sellPrice - prevClose) * soldShares - fee) * txFx;
+    soldTodayPrevCloseCny += tx.tx_type === 'buy' ? fee * txFx : soldShares * prevClose * txFx;
   }
 
   const dailyPnlCny = activeInvestedDailyPnlCny + soldTodayDailyPnlCny;
@@ -2203,10 +2227,11 @@ export function buildPlatformInvestmentSummaries(params: {
   // Include same-day sell/liquidation intraday PnL vs prev_close per platform
   for (const tx of params.transactions) {
     if (params.scope !== 'all' && tx.owner !== params.scope) continue;
-    if (tx.tx_type !== 'sell' || tx.tx_date !== effectiveToday) continue;
+    if (tx.tx_date !== effectiveToday) continue;
     const matchedH =
       (tx.holding_id ? holdingById.get(tx.holding_id) : undefined) ||
       holdingBySym.get(`${tx.owner}::${tx.platform}::${tx.symbol.trim().toUpperCase()}`);
+    if (tx.tx_type !== 'sell' && !closedBuy(tx, matchedH)) continue;
     if (matchedH && !isInvestmentHolding(matchedH)) continue;
 
     const soldShares = Math.max(0, Number(tx.shares) || 0);
@@ -2229,8 +2254,8 @@ export function buildPlatformInvestmentSummaries(params: {
 
     const txFx = getFxToCny(tx.currency, fxMap);
     const fee = Math.max(0, Number(tx.fee) || 0);
-    acc.soldTodayDailyPnlCny += ((sellPrice - prevClose) * soldShares - fee) * txFx;
-    acc.soldTodayPrevCloseCny += soldShares * prevClose * txFx;
+    acc.soldTodayDailyPnlCny += ((tx.tx_type === 'buy' ? prevClose - sellPrice : sellPrice - prevClose) * soldShares - fee) * txFx;
+    acc.soldTodayPrevCloseCny += tx.tx_type === 'buy' ? fee * txFx : soldShares * prevClose * txFx;
   }
 
   const totalInvestedValue = Array.from(accMap.values()).reduce(
@@ -2555,8 +2580,8 @@ export function buildLiveDailyHoldingAttributionMap(params: {
   for (const tx of params.transactions) {
     if (params.scope !== 'all' && tx.owner !== params.scope) continue;
     if (tx.tx_date !== params.todayDate) continue;
-    if (tx.tx_type !== 'sell' && tx.tx_type !== 'dividend') continue;
     const matched = tx.holding_id ? holdingById.get(tx.holding_id) : undefined;
+    if (tx.tx_type !== 'sell' && tx.tx_type !== 'dividend' && !closedBuy(tx, matched)) continue;
     if (matched && !isInvestmentHolding(matched)) continue;
 
     const key = buildHoldingAttributionKey({
@@ -2572,7 +2597,7 @@ export function buildLiveDailyHoldingAttributionMap(params: {
 
     let extraDayPnl = 0;
     let extraRealized = Number(tx.realized_pnl_cny) || 0;
-    if (tx.tx_type === 'sell' && shares > 0 && price > 0) {
+    if ((tx.tx_type === 'sell' || tx.tx_type === 'buy') && shares > 0 && price > 0) {
       const q = quoteMap.get(tx.symbol.trim().toUpperCase());
       const prevClose =
         q && Number(q.prev_close) > 0
@@ -2582,7 +2607,7 @@ export function buildLiveDailyHoldingAttributionMap(params: {
             : matched && Number(matched.avg_cost) > 0
               ? Number(matched.avg_cost)
               : price;
-      extraDayPnl = ((price - prevClose) * shares - fee) * fx;
+      extraDayPnl = ((tx.tx_type === 'buy' ? prevClose - price : price - prevClose) * shares - fee) * fx;
     } else if (tx.tx_type === 'dividend') {
       const divCny = Math.abs(extraRealized) > 1e-6 ? extraRealized : Math.max(0, shares * price - fee) * fx;
       extraRealized = divCny;
