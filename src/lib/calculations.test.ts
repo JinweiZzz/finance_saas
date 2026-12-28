@@ -24,6 +24,24 @@ import { parseHoldingsCsv } from './parsers';
 import type { BenchmarkPoint, CashFlow, FxRate, Holding, MarketQuote, PortfolioSnapshot, Transaction } from '../types';
 
 describe('portfolio calculations', () => {
+  it('charges only post-fill moves and fees for new and added shares', () => {
+    const day = '2026-12-28';
+    const h: Holding = { ...holdings[0], shares: 10, avg_cost: 20.1 };
+    const q: MarketQuote = { symbol: h.symbol, market: h.market, currency: 'USD',
+      price: 19, prev_close: 21, is_estimated: false };
+    const buy: Transaction = { ...h, id: 'fill', holding_id: h.id, tx_type: 'buy',
+      tx_date: day, price: 20, fee: 1 };
+    const rates = [{ pair: 'USD_CNY', rate: 7 }] as FxRate[];
+    const pnl = (shares: number, date: string) => enrichHoldings([{ ...h, shares }],
+      [q], rates, 'all', new Date(), [buy], date)[0].dailyPnlCny;
+    expect(pnl(10, day)).toBeCloseTo(-77);
+    expect(pnl(15, day)).toBeCloseTo(-147);
+    expect(pnl(10, '2026-12-29')).toBeCloseTo(-140);
+    const sell: Transaction = { ...buy, id: 'exit', tx_type: 'sell', price: 22 };
+    expect(summarizePortfolio([], [buy, sell], rates, 'all', [q], day,
+      [{ ...h, is_active: false, shares: 0 }]).dailyPnlCny).toBeCloseTo(126);
+  });
+
   const holdings: Holding[] = [
     {
       id: '1',

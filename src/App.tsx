@@ -185,12 +185,12 @@ export default function App() {
 
   const enrichedHoldings = useMemo(() => {
     if (!data) return [];
-    return enrichHoldings(data.holdings, effectiveQuotes, data.fxRates, scope);
+    return enrichHoldings(data.holdings, effectiveQuotes, data.fxRates, scope, new Date(), data.transactions);
   }, [data, effectiveQuotes, scope]);
 
   const allEnrichedHoldings = useMemo(() => {
     if (!data) return [];
-    return enrichHoldings(data.holdings, effectiveQuotes, data.fxRates, 'all');
+    return enrichHoldings(data.holdings, effectiveQuotes, data.fxRates, 'all', new Date(), data.transactions);
   }, [data, effectiveQuotes]);
 
   const todayDateStr = useMemo(
